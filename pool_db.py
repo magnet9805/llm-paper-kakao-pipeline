@@ -62,7 +62,12 @@ CREATE TABLE IF NOT EXISTS paper_keywords (
     score      REAL NOT NULL,
     PRIMARY KEY (paper_id, keyword_id)
 );
-CREATE INDEX IF NOT EXISTS paper_keywords_keyword_id_idx ON paper_keywords (keyword_id);
+-- find_candidates()용 커버링 인덱스: 행이 논문 순서로 적재돼 있어 keyword_id 인덱스만 두면
+-- 같은 키워드의 행을 테이블 곳곳에서 읽느라 캐시가 빈 첫 조회가 수 초 걸렸다. score까지 인덱스에
+-- 넣어 테이블을 읽지 않는 index-only scan으로 처리한다 (옛 keyword_id 단독 인덱스는 대체).
+DROP INDEX IF EXISTS paper_keywords_keyword_id_idx;
+CREATE INDEX IF NOT EXISTS paper_keywords_keyword_cover_idx
+    ON paper_keywords (keyword_id) INCLUDE (paper_id, score);
 
 -- 풀 갱신 시각 등 단일 값 메타데이터 (pool_coverage()의 updated_at).
 CREATE TABLE IF NOT EXISTS pool_meta (
