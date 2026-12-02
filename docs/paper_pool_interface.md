@@ -1,9 +1,9 @@
-# 공용 논문 풀 접근 인터페이스 (초안 v0.1)
+# 공용 논문 풀 접근 인터페이스 (v1.0 - 합의됨)
 
 > 대상: 에이전트 개발 담당 (7-4 RAG 에이전트, 7-5 라우터/통합 에이전트)
-> 작성: DB/서버 담당. **합의 전 초안** - 함수 이름·인자·반환 형태에 의견 주세요.
-> 합의되면 DB 쪽은 이 시그니처대로 `paper_pool.py`를 구현하고, 에이전트 쪽은 구현을
-> 기다리지 않고 이 시그니처 기준으로 (필요하면 가짜 데이터로) 개발을 시작하면 됩니다.
+> 작성: DB/서버 담당. v0.1 초안을 그대로 합의했고, 아래 "함수 (7-1에서 구현)"은
+> `paper_pool.py`에 구현 완료됐다 (2026-12, 실제 풀 1,058,855편 기준 각 호출 약 20~300ms).
+> 시그니처를 바꿔야 하면 이 문서부터 고치고 양쪽이 확인한 뒤 코드를 바꾼다.
 
 ## 원칙
 
@@ -51,10 +51,14 @@ def normalize_keywords(texts: list[str]) -> dict[str, list[str]]
     # - 한 표현이 여러 keyword_id에 걸릴 수 있음 (OpenAlex 별칭이 모호한 경우) -> 리스트로 반환
     # - 사전에 없으면 빈 리스트 (= RAG 에이전트의 "필터 완화" 분기 조건)
     # - 비교 전 정규화: 소문자, 앞뒤 공백 제거, 연속 공백/하이픈/언더스코어 -> 공백 1개
+    # - 결과 dict의 키는 입력 원문 그대로 (정규화 전 문자열)
+    # - 목록 순서: display_name 자체가 일치한 것 먼저, 그다음 OpenAlex 논문 수 많은 순
+    #   (실측: "RAG" -> ["rag", "retrieval-augmented-generation", "region-adjacency-graph"])
 
 def find_candidates(keyword_ids: list[str], limit: int = 2000) -> list[str]
     # 키워드 중 하나라도 달린 논문의 paper_id 목록 (메타데이터 필터링 1단계).
-    # 겹치는 키워드 수 많은 순 -> 키워드 점수 합 높은 순으로 정렬.
+    # 겹치는 키워드 수 많은 순 -> 키워드 점수 합 높은 순으로 정렬 (동점은 paper_id 순 - 결과가 매번 같음).
+    # 흔한 키워드(예: large-language-models)는 후보가 수만 편이라 limit에서 잘린다 -> 총 개수는 count_by_keywords.
 
 def count_by_keywords(keyword_ids: list[str]) -> int
     # find_candidates의 총 개수 (7-2 "결과가 적으면 보강 수집" 임계값 판단용)

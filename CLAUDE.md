@@ -63,15 +63,25 @@ FastAPI, Docker, MCP, LangGraph/LangChain, RAGAS, AWS, vLLM, A2A
 6. [x] RAGAS로 요약 품질 평가 하네스 구축 (실제로는 ragas 패키지를 포기하고 직접
    구현 - 아래 "요약 품질 평가" 섹션 참고)
 7. [ ] AI와 함께 읽기 - 공용 논문 풀 + RAG/멀티에이전트 질의응답 (아래 "AI와 함께 읽기" 섹션 참고)
-   - [ ] 7-1. 공용 논문 풀 사전 적재 (Kaggle arXiv dump 중 OpenAlex에 있는 논문, 제목+초록+OpenAlex 키워드)
+   - [x] 7-1. 공용 논문 풀 사전 적재 (Kaggle arXiv dump 중 OpenAlex에 있는 논문, 제목+초록+OpenAlex 키워드)
      + OpenAlex 키워드 기반 별칭 사전 구축 (아래 "7-1 진행 상황" 참고)
      - [x] 7-1-a. OpenAlex 샘플 검증 (일치율, `display_name_alternatives` 존재, 과금 구조)
-     - [x] 7-1-b. 접근 함수 인터페이스 초안 (`docs/paper_pool_interface.md`) - 팀원 합의 대기
+     - [x] 7-1-b. 접근 함수 인터페이스 초안 (`docs/paper_pool_interface.md`) - 초안 그대로 합의됨 (v1.0)
      - [x] 7-1-c. docker-compose에 PostgreSQL+pgvector 추가 + 풀 스키마 (`pool_db.py`)
-     - [ ] 7-1-d. 적재 스크립트 `load_pool.py` (filter -> openalex -> keywords -> load, 재개 가능) -
-       495편 샘플로 전 단계 검증 완료(재실행해도 중복 없음, 별칭 조회·전문 검색 확인).
-       전체 OpenAlex 조회 진행 중 (하루 예산 $1이라 이틀에 나눠 실행) -> 이후 keywords, load
-     - [ ] 7-1-e. `paper_pool.py` 구현 (인터페이스 합의 후)
+     - [x] 7-1-d. 적재 스크립트 `load_pool.py` (filter -> openalex -> keywords -> load, 재개 가능) -
+       전체 적재 완료 (2026-11-26): 논문 1,058,855편(1990-01 ~ 2026-11), OpenAlex 키워드 391,980개,
+       별칭 1,531,700행, 논문-키워드 7,000,185행. OpenAlex 비용 총 약 $1.48(2일).
+       OpenAlex 일치 1,060,382편 중 1,328편은 다른 arXiv 논문과 같은 OpenAlex work로 합쳐져 있어
+       `openalex_id UNIQUE`에 걸려 빠짐 (0.1%, 의도적으로 둠).
+       `load`는 COPY 이후 최종 INSERT까지 수 분 걸리므로 그동안 Docker Desktop을 끄지 말 것
+       (한 트랜잭션이라 끊기면 전부 롤백되고, 재실행하면 된다).
+       확인된 한계: `ts_rank`가 상위 결과에 거의 같은 점수(1.0)를 줘서 순위 변별력이 약함 -> 7-4 BM25
+       결정 때 반영. 별칭 "rag"가 region-adjacency-graph에도 걸리는 식의 모호성 존재(설계대로).
+     - [x] 7-1-e. `paper_pool.py` 구현 - get_paper(s), normalize_keywords, find_candidates,
+       count_by_keywords, pool_coverage (search_text/search_vector는 7-2/7-4에서 추가). 실제 풀에서
+       호출당 약 20~300ms. `find_candidates`는 캐시가 빈 첫 조회가 1~6초 걸려서
+       `paper_keywords (keyword_id) INCLUDE (paper_id, score)` 커버링 인덱스로 바꿔 index-only scan으로
+       처리함 (행이 논문 순서로 적재돼 같은 키워드 행이 테이블 곳곳에 흩어져 있었던 게 원인).
      - [x] 7-1-f. 기존 SQLite 테이블(users 등)을 PostgreSQL로 이전 (`db.py` 전 함수 테스트,
        로컬 uvicorn·Docker web 컨테이너 기동 확인. 카카오 로그인 실제 플로우는 브라우저 확인 필요)
    - [ ] 7-2. 키워드 추가 시 풀 검색 + 결과가 적으면 보강 수집 (메타데이터 먼저 저장,
@@ -841,7 +851,8 @@ Gemini 무료 티어 할당량이 유한하므로("LLM 모델 선택" 섹션 참
 ## 다음에 할 일
 
 2-1~2-5, 3(Docker 컨테이너화), 4(MCP 서버 분리), 5(LangGraph 그래프화),
-6(요약 품질 평가 - ragas 대신 evaluator.py 직접 구현)까지 완료됨. 다음은 로드맵
-7번(AI와 함께 읽기)을 7-1(공용 논문 풀 사전 적재)부터 진행하고, AWS 배포 + 스케줄링은
+6(요약 품질 평가 - ragas 대신 evaluator.py 직접 구현)까지 완료됨. 7-1(공용 논문 풀 사전 적재 +
+`paper_pool.py` 접근 함수)도 완료됐다. 다음은 7-2(키워드 추가 시 풀 검색 + 보강 수집)이며, 시작 전에
+임베딩 모델(벡터 차원)과 보강 수집 임계값을 사용자와 정해야 한다. 7번을 마친 뒤 AWS 배포 + 스케줄링은
 그 다음(8번)에 한다. 7번의 "미결 사항"에 걸리는 부분은 구현 전에 사용자에게 먼저 확인할 것.
 진행하기 전에 이 파일의 로드맵 체크리스트를 업데이트해서 어디까지 했는지 계속 반영할 것.
