@@ -69,6 +69,18 @@ DROP INDEX IF EXISTS paper_keywords_keyword_id_idx;
 CREATE INDEX IF NOT EXISTS paper_keywords_keyword_cover_idx
     ON paper_keywords (keyword_id) INCLUDE (paper_id, score);
 
+-- 초록 임베딩 (embeddings.py의 bge-small-en-v1.5, 384차원). pool_papers에 컬럼으로 넣지 않고 따로 둔
+-- 이유: (1) 106만 행 UPDATE로 넓은 pool_papers 행(초록, tsvector)을 전부 다시 쓰지 않아도 되고,
+-- (2) "아직 임베딩이 없는 논문" = pool_papers에는 있고 여기엔 없는 행이라 그대로 임베딩 대기열이 된다.
+-- float16(halfvec)으로 저장 - 106만 편 약 0.8GB.
+CREATE TABLE IF NOT EXISTS pool_embeddings (
+    paper_id  TEXT PRIMARY KEY REFERENCES pool_papers(paper_id) ON DELETE CASCADE,
+    embedding halfvec(384) NOT NULL
+);
+-- 풀 전체 유사도 검색용 근사 인덱스. 대량 적재(embed_pool.py import)는 이 인덱스를 지우고 넣은 뒤 다시 만든다.
+CREATE INDEX IF NOT EXISTS pool_embeddings_hnsw_idx
+    ON pool_embeddings USING hnsw (embedding halfvec_cosine_ops);
+
 -- 풀 갱신 시각 등 단일 값 메타데이터 (pool_coverage()의 updated_at).
 CREATE TABLE IF NOT EXISTS pool_meta (
     key   TEXT PRIMARY KEY,

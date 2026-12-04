@@ -18,6 +18,9 @@ services:
   # 로컬에서 적재 스크립트(uv run python load_pool.py ...)를 돌릴 수 있게 5432를 호스트에 연다.
   db:
     image: pgvector/pgvector:pg17
+    # Docker 기본 /dev/shm(64MB)으로는 병렬 HNSW 인덱스 빌드(embed_pool.py import)가
+    # "could not resize shared memory segment"로 실패한다 - maintenance_work_mem만큼 공유 메모리를 쓴다.
+    shm_size: 3gb
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-paper}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-paper}
