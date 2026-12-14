@@ -84,7 +84,7 @@ FastAPI, Docker, MCP, LangGraph/LangChain, RAGAS, AWS, vLLM, A2A
        처리함 (행이 논문 순서로 적재돼 같은 키워드 행이 테이블 곳곳에 흩어져 있었던 게 원인).
      - [x] 7-1-f. 기존 SQLite 테이블(users 등)을 PostgreSQL로 이전 (`db.py` 전 함수 테스트,
        로컬 uvicorn·Docker web 컨테이너 기동 확인. 카카오 로그인 실제 플로우는 브라우저 확인 필요)
-   - [ ] 7-2. 키워드 추가 시 풀 검색 + 결과가 적으면 보강 수집 (메타데이터 먼저 저장,
+   - [x] 7-2. 키워드 추가 시 풀 검색 + 결과가 적으면 보강 수집 (메타데이터 먼저 저장,
      임베딩은 대기열 -> 야간 일괄 처리)
      - [x] 7-2-a. 임베딩 기반 마련: `embeddings.py`(모델·입력 규칙·fastembed 계산), `pool_embeddings`
        테이블(halfvec(384) + HNSW, 이 테이블에 행이 없는 논문 = 임베딩 대기열), `embed_pool.py import`
@@ -98,7 +98,33 @@ FastAPI, Docker, MCP, LangGraph/LangChain, RAGAS, AWS, vLLM, A2A
        (Save & Run All)으로 돌려야 결과가 노트북 페이지 Output 탭에 남는다.
        HNSW 병렬 빌드는 `maintenance_work_mem`만큼 `/dev/shm`을 써서 Docker 기본 64MB로는 실패한다 ->
        docker-compose `db`에 `shm_size: 3gb` 추가 (8번 RDS에서는 해당 없음, EC2+compose면 그대로 필요).
-     - [ ] 7-2-c. 키워드 등록 시 키워드별 풀 검색 + 50편 미만이면 arXiv API 보강 수집 + 야간 대기열 임베딩
+     - [x] 7-2-c. 키워드 등록 시 키워드별 풀 검색 + 50편 미만이면 arXiv API 보강 수집 + 야간 대기열 임베딩
+       (`pool_supplement.py`, `embed_pool.py embed-queue`). 확정된 규칙 (2026-12-14, 사용자 결정):
+       - 흐름: `POST /api/keyword-groups`, `POST /api/keyword-groups/{id}/keywords`가 응답한 **뒤**
+         FastAPI `BackgroundTasks`로 `request_supplement(keywords)` 실행 (사용자는 기다리지 않음, 실패해도 등록엔 영향 없음).
+       - 판단: 키워드별로 별칭 사전에 없거나 `count_by_keywords < 50`이면 대상. `pool_supplements` 테이블
+         (키 = `normalize_keyword_text` 결과)에 기록하고, **보강을 마친 키워드는 30일 지나야 다시 수집**한다.
+         이 기록이 필요한 이유: 보강 논문은 OpenAlex 키워드가 없을 수 있어 `count_by_keywords`가 안 늘어서,
+         기록이 없으면 등록할 때마다 다시 수집하게 된다.
+       - 수집: arXiv API `ti:"구문" OR abs:"구문"` 관련도순 **100편**(요청 1회, 요청 간 3초 규칙) -> CS/AI
+         카테고리(`load_pool.is_target_category`)이고 풀에 없는 논문만 `source='arxiv_api'`로 적재.
+       - 키워드 연결: 새 논문을 OpenAlex에서 조회해 키워드를 붙이고(처음 보는 키워드는 별칭 사전에도 추가),
+         **OpenAlex에 아직 없는 논문(최근 논문)은 키워드 없이 적재**한다 - 키워드 필터(`find_candidates`)로는
+         안 걸리고 벡터/BM25(필터 완화 단계)로만 찾힌다. 사전 적재의 "OpenAlex에 있는 논문만" 규칙과 다른 점.
+         같은 OpenAlex work가 이미 다른 arXiv 논문에 붙어 있으면 `openalex_id`만 비우고 넣는다.
+       - 처리: `pool_supplements`의 pending을 `FOR UPDATE SKIP LOCKED`로 하나씩 잡아 처리 (서버 프로세스가
+         여러 개여도 중복 처리 없음, 1시간 넘게 멈춘 작업은 다시 잡음).
+       - 임베딩: 적재 때는 안 하고 대기열로 남긴다 -> `uv run python embed_pool.py embed-queue`가 fastembed로
+         처리 (로컬 CPU 약 1편/초 - 15편 18초, 모델 로드 포함). 매일 밤 자동 실행은 8번에서 스케줄링.
+       - CLI: `uv run python pool_supplement.py request "kw" ... | run | backfill | status`.
+         `backfill`은 이미 등록된 사용자 키워드 전체를 한 번에 판단·수집한다 (7-2-c 이전에 등록된 키워드용).
+       - 함정: httpx는 INFO 로그에 요청 URL 전체를 찍는데 OpenAlex URL에 `api_key`가 들어 있다 -> CLI에서
+         `httpx` 로거를 WARNING으로 내려둠. 로깅 설정을 바꿀 때 다시 INFO로 올리지 말 것.
+       - fastembed 모델(약 130MB)은 기본으로 OS 임시 폴더(`fastembed_cache`)에 받아져 지워지면 다시 받는다.
+         서버에서는 `FASTEMBED_CACHE_PATH` 환경변수로 영구 경로(Docker면 볼륨)를 지정할 것 (8번).
+       - 테스트: "agent2agent protocol"(사전에 없음) arXiv 7편 중 2편 추가, "LLM personas"(풀 29편) 64편 중
+         13편 추가(그중 9편 OpenAlex 키워드 연결), "speculative decoding"(748편)은 대상 아님, 재요청 시 30일
+         규칙으로 건너뜀, embed-queue로 대기열 0 확인.
    - [ ] 7-3. 발송 파이프라인을 "발송 결정(새벽)"과 "발송(아침)"으로 분리 + 발송 결정 시
      전문·레퍼런스 수집, 레퍼런스 중요도 계산, 브리핑 생성 (비동기)
    - [ ] 7-4. 논문 분석 에이전트 / RAG 에이전트 (섹션 청킹, 하이브리드 검색: 벡터 + BM25 + RRF)
@@ -880,7 +906,8 @@ Gemini 무료 티어 할당량이 유한하므로("LLM 모델 선택" 섹션 참
 
 2-1~2-5, 3(Docker 컨테이너화), 4(MCP 서버 분리), 5(LangGraph 그래프화),
 6(요약 품질 평가 - ragas 대신 evaluator.py 직접 구현)까지 완료됨. 7-1(공용 논문 풀 사전 적재 +
-`paper_pool.py` 접근 함수)도 완료됐다. 다음은 7-2(키워드 추가 시 풀 검색 + 보강 수집)이며, 시작 전에
-임베딩 모델(벡터 차원)과 보강 수집 임계값을 사용자와 정해야 한다. 7번을 마친 뒤 AWS 배포 + 스케줄링은
+`paper_pool.py` 접근 함수)와 7-2(초록 임베딩 106만 편 + 키워드 등록 시 보강 수집)도 완료됐다.
+다음은 7-3(발송 결정/발송 분리 + 전문·레퍼런스 수집, 중요도, 브리핑)이며, 시작 전에 미결 사항 중
+"중요 레퍼런스 상위 n편의 n"을 사용자와 정해야 한다. 7번을 마친 뒤 AWS 배포 + 스케줄링은
 그 다음(8번)에 한다. 7번의 "미결 사항"에 걸리는 부분은 구현 전에 사용자에게 먼저 확인할 것.
 진행하기 전에 이 파일의 로드맵 체크리스트를 업데이트해서 어디까지 했는지 계속 반영할 것.

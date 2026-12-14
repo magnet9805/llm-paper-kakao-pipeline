@@ -59,6 +59,9 @@ def find_candidates(keyword_ids: list[str], limit: int = 2000) -> list[str]
     # 키워드 중 하나라도 달린 논문의 paper_id 목록 (메타데이터 필터링 1단계).
     # 겹치는 키워드 수 많은 순 -> 키워드 점수 합 높은 순으로 정렬 (동점은 paper_id 순 - 결과가 매번 같음).
     # 흔한 키워드(예: large-language-models)는 후보가 수만 편이라 limit에서 잘린다 -> 총 개수는 count_by_keywords.
+    # 주의 (7-2-c 이후): 키워드 등록 시 arXiv에서 보강 수집된 최근 논문 중 OpenAlex에 아직 없는 것은
+    #   키워드가 없어서 여기에 안 나온다 (PoolPaper.keywords도 빈 리스트). 이런 논문은 필터 완화 단계의
+    #   벡터/BM25 검색으로만 찾히므로, 후보가 적을 때 필터 완화로 넘어가는 순서가 중요하다.
 
 def count_by_keywords(keyword_ids: list[str]) -> int
     # find_candidates의 총 개수 (7-2 "결과가 적으면 보강 수집" 임계값 판단용)
