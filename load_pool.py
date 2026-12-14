@@ -24,7 +24,7 @@ import httpx
 from dotenv import load_dotenv
 
 from db import get_connection
-from pool_db import init_pool_db, normalize_keyword_text
+from pool_db import init_pool_db, keyword_alias_rows
 
 load_dotenv()
 
@@ -169,6 +169,35 @@ def _arxiv_id_of(work: dict, by_doi: dict[str, str]) -> str | None:
     return None
 
 
+def fetch_openalex_works(client: httpx.Client, paper_ids: list[str]) -> tuple[list[dict], float]:
+    """
+    arXiv 논문 최대 BATCH편 -> OpenAlex work(키워드 포함) 1회 조회. OpenAlex에 없는 논문은 결과에서 빠진다.
+    반환: ([{"paper_id", "openalex_id", "keywords": [{"id", "display_name", "score"}]}], 비용 USD)
+    pool_supplement.py(7-2-c 보강 수집)도 이 함수를 쓴다.
+    """
+    by_doi = {f"10.48550/arxiv.{pid}".lower(): pid for pid in paper_ids}
+    data = _get(client, "/works", {
+        "filter": "doi:" + "|".join(by_doi),
+        "select": "id,doi,keywords,locations",
+        "per_page": 200,
+    })
+    records = []
+    for w in data["results"]:
+        pid = _arxiv_id_of(w, by_doi)
+        if pid is None:
+            continue
+        records.append({
+            "paper_id": pid,
+            "openalex_id": w["id"].rsplit("/", 1)[-1],
+            "keywords": [
+                {"id": k["id"].rsplit("/", 1)[-1], "display_name": k["display_name"],
+                 "score": k["score"]}
+                for k in (w.get("keywords") or [])
+            ],
+        })
+    return records, data["meta"].get("cost_usd") or 0.0
+
+
 def cmd_openalex(max_requests: int | None) -> None:
     checked = _read_checked(WORKS_CHECKED)
     pending = []
@@ -181,33 +210,30 @@ def cmd_openalex(max_requests: int | None) -> None:
           f"예상 요청 {-(-len(pending) // BATCH):,}회")
 
     with httpx.Client(headers=HEADERS, timeout=60) as client:
-        def fetch_batch(batch):
-            by_doi = {f"10.48550/arxiv.{pid}".lower(): pid for pid in batch}
-            data = _get(client, "/works", {
-                "filter": "doi:" + "|".join(by_doi),
-                "select": "id,doi,keywords,locations",
-                "per_page": 200,
-            })
-            records = []
-            for w in data["results"]:
-                pid = _arxiv_id_of(w, by_doi)
-                if pid is None:
-                    continue
-                records.append({
-                    "paper_id": pid,
-                    "openalex_id": w["id"].rsplit("/", 1)[-1],
-                    "keywords": [
-                        {"id": k["id"].rsplit("/", 1)[-1], "display_name": k["display_name"],
-                         "score": k["score"]}
-                        for k in (w.get("keywords") or [])
-                    ],
-                })
-            return records, data["meta"].get("cost_usd") or 0.0
-
-        _run_batches("openalex", pending, fetch_batch, WORKS, WORKS_CHECKED, max_requests)
+        _run_batches("openalex", pending, lambda batch: fetch_openalex_works(client, batch),
+                     WORKS, WORKS_CHECKED, max_requests)
 
 
 # ---------------------------------------------------------------- 3. keywords (키워드 -> 별칭)
+
+def fetch_openalex_keywords(client: httpx.Client, keyword_ids: list[str]) -> tuple[list[dict], float]:
+    """
+    키워드 slug 최대 BATCH개 -> 키워드 개체(별칭 포함) 1회 조회.
+    반환: ([{"keyword_id", "display_name", "alternatives", "works_count"}], 비용 USD)
+    """
+    data = _get(client, "/keywords", {
+        "filter": "id:" + "|".join(keyword_ids),
+        "select": "id,display_name,display_name_alternatives,works_count",
+        "per_page": 200,
+    })
+    records = [{
+        "keyword_id": k["id"].rsplit("/", 1)[-1],
+        "display_name": k["display_name"],
+        "alternatives": k.get("display_name_alternatives") or [],
+        "works_count": k.get("works_count"),
+    } for k in data["results"]]
+    return records, data["meta"].get("cost_usd") or 0.0
+
 
 def cmd_keywords(max_requests: int | None) -> None:
     keyword_ids = set()
@@ -220,21 +246,8 @@ def cmd_keywords(max_requests: int | None) -> None:
     print(f"keywords: 풀에 등장한 키워드 {len(keyword_ids):,}개 중 남은 {len(pending):,}개")
 
     with httpx.Client(headers=HEADERS, timeout=60) as client:
-        def fetch_batch(batch):
-            data = _get(client, "/keywords", {
-                "filter": "id:" + "|".join(batch),
-                "select": "id,display_name,display_name_alternatives,works_count",
-                "per_page": 200,
-            })
-            records = [{
-                "keyword_id": k["id"].rsplit("/", 1)[-1],
-                "display_name": k["display_name"],
-                "alternatives": k.get("display_name_alternatives") or [],
-                "works_count": k.get("works_count"),
-            } for k in data["results"]]
-            return records, data["meta"].get("cost_usd") or 0.0
-
-        _run_batches("keywords", pending, fetch_batch, KEYWORDS, KEYWORDS_CHECKED, max_requests)
+        _run_batches("keywords", pending, lambda batch: fetch_openalex_keywords(client, batch),
+                     KEYWORDS, KEYWORDS_CHECKED, max_requests)
 
 
 # ---------------------------------------------------------------- 4. load (PostgreSQL)
@@ -301,16 +314,7 @@ def cmd_load() -> None:
 
         def alias_rows():
             for kid, k in keywords.items():
-                seen = set()
-                # slug도 별칭에 넣는다 - display_name이 "transformer models"라 slug "transformer"로만
-                # 들어오는 사용자 입력이 안 걸리는 경우가 있다.
-                candidates = [(k["display_name"], True), (kid, False)] + \
-                             [(a, False) for a in k["alternatives"]]
-                for text, primary in candidates:
-                    norm = normalize_keyword_text(text)
-                    if norm and norm not in seen:
-                        seen.add(norm)
-                        yield (norm, kid, primary)
+                yield from keyword_alias_rows(kid, k["display_name"], k["alternatives"])
 
         n = _copy_rows(cur, "tmp_aliases", ["alias_norm", "keyword_id", "is_primary"], alias_rows())
         print(f"load: 키워드 {len(keywords):,}개, 별칭 {n:,}행 COPY")

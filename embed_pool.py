@@ -6,10 +6,13 @@
         풀에 있는 paper_id만 넣고, 이미 임베딩이 있는 논문은 덮어쓴다. 끝나면 HNSW 인덱스를 다시 만들고,
         일부 논문을 로컬 fastembed로 다시 계산해 Kaggle 결과와 같은 벡터인지 확인한다.
 
+    uv run python embed_pool.py embed-queue [--limit N]
+        임베딩 대기열(pool_papers에는 있고 pool_embeddings에는 없는 논문 - 주로 7-2-c 보강 수집분)을
+        로컬 fastembed로 계산해 넣는다. 야간 일괄 처리용 (매일 자동 실행은 로드맵 8번에서 스케줄링).
+        HNSW 인덱스는 그대로 두고 행 단위로 추가한다 - 하루 수백 편 규모라 지우고 다시 만들 필요 없음.
+
     uv run python embed_pool.py status
         임베딩이 있는 논문 수 / 없는(대기열) 논문 수.
-
-야간 대기열 처리(임베딩 없는 논문을 fastembed로 계산)는 7-2의 보강 수집과 함께 추가한다.
 """
 
 import argparse
@@ -110,6 +113,42 @@ def verify() -> bool:
     return len(low) <= len(rows) // 2
 
 
+QUEUE_BATCH = 256  # 한 번에 꺼내 계산하고 커밋하는 논문 수 - 중간에 끊겨도 앞 배치는 남는다
+
+
+def cmd_embed_queue(limit: int | None) -> None:
+    init_pool_db()
+    total = 0
+    start = time.time()
+    while limit is None or total < limit:
+        size = QUEUE_BATCH if limit is None else min(QUEUE_BATCH, limit - total)
+        with get_connection() as conn:
+            register_vector(conn)
+            rows = conn.execute(
+                """
+                SELECT p.paper_id, p.title, p.abstract FROM pool_papers p
+                WHERE NOT EXISTS (SELECT 1 FROM pool_embeddings e WHERE e.paper_id = p.paper_id)
+                ORDER BY p.created_at, p.paper_id
+                LIMIT %s
+                """,
+                (size,),
+            ).fetchall()
+            if not rows:
+                break
+            vecs = embeddings.embed_documents(
+                [embeddings.document_text(r["title"], r["abstract"]) for r in rows]
+            )
+            with conn.cursor() as cur:
+                cur.executemany(
+                    "INSERT INTO pool_embeddings (paper_id, embedding) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    [(r["paper_id"], HalfVector(v)) for r, v in zip(rows, vecs)],
+                )
+        total += len(rows)
+        print(f"embed-queue: {total:,}편 ({time.time() - start:.0f}초)")
+    print(f"embed-queue: 이번 실행 {total:,}편 임베딩")
+    cmd_status()
+
+
 def cmd_status() -> None:
     with get_connection() as conn:
         row = conn.execute("""
@@ -126,10 +165,14 @@ def main() -> None:
     p = sub.add_parser("import")
     p.add_argument("--ids", type=Path, default=DEFAULT_IDS)
     p.add_argument("--vectors", type=Path, default=DEFAULT_VECTORS)
+    p = sub.add_parser("embed-queue")
+    p.add_argument("--limit", type=int, default=None, help="이번 실행에서 임베딩할 최대 논문 수")
     sub.add_parser("status")
     args = parser.parse_args()
     if args.cmd == "import":
         cmd_import(args.ids, args.vectors)
+    elif args.cmd == "embed-queue":
+        cmd_embed_queue(args.limit)
     else:
         cmd_status()
 

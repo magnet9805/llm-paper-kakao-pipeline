@@ -15,7 +15,7 @@ from typing import Literal
 
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
@@ -38,6 +38,8 @@ from db import (
 from kakao_sender import refresh_user_access_token, send_papers
 from keyword_chat import chat_turn
 from pipeline_graph import run_pipeline
+from pool_db import init_pool_db
+from pool_supplement import request_supplement
 from summarizer import SummaryQuotaExceededError
 
 load_dotenv()
@@ -72,6 +74,7 @@ oauth.register(
 @app.on_event("startup")
 def on_startup():
     init_db()
+    init_pool_db()  # 보강 수집 기록(pool_supplements) 등 공용 풀 테이블
 
 
 def require_login(request: Request) -> int:
@@ -210,14 +213,18 @@ class KeywordGroupCreate(BaseModel):
 
 @app.post("/api/keyword-groups")
 async def create_keyword_group_endpoint(
-    body: KeywordGroupCreate, user_id: int = Depends(require_login)
+    body: KeywordGroupCreate, background_tasks: BackgroundTasks, user_id: int = Depends(require_login)
 ):
     """
     "관심 논문 알리미 > 관심 키워드 직접 입력"(source="manual") 및 "LLM과 대화하며
     찾기"(source="llm_chat") 화면 양쪽에서 [등록] 버튼을 눌렀을 때 공통으로 호출되는
     API. title과 keywords 목록을 받아 로그인한 사용자 소유로 저장한다.
+
+    응답을 돌려준 뒤 백그라운드에서 키워드별로 공용 풀을 확인하고, 논문이 적은 키워드는
+    arXiv에서 보강 수집한다 (로드맵 7-2-c, pool_supplement.py). 사용자는 기다리지 않는다.
     """
     group = create_keyword_group(user_id, body.title, body.keywords, source=body.source)
+    background_tasks.add_task(request_supplement, body.keywords)
     return group
 
 
@@ -279,15 +286,17 @@ class KeywordCreate(BaseModel):
 
 @app.post("/api/keyword-groups/{group_id}/keywords")
 async def add_keyword_endpoint(
-    group_id: int, body: KeywordCreate, user_id: int = Depends(require_login)
+    group_id: int, body: KeywordCreate, background_tasks: BackgroundTasks,
+    user_id: int = Depends(require_login),
 ):
     """
     그룹에 키워드 하나 추가. 마이페이지에서 [+] 버튼 → 텍스트 입력 → 엔터/체크(✓)로
-    확정했을 때 호출된다.
+    확정했을 때 호출된다. 그룹 생성과 같이 응답 후 보강 수집을 백그라운드로 돌린다.
     """
     keyword = add_keyword(user_id, group_id, body.text)
     if keyword is None:
         raise HTTPException(status_code=404, detail="그룹을 찾을 수 없습니다.")
+    background_tasks.add_task(request_supplement, [body.text])
     return keyword
 
 

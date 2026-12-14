@@ -81,6 +81,21 @@ CREATE TABLE IF NOT EXISTS pool_embeddings (
 CREATE INDEX IF NOT EXISTS pool_embeddings_hnsw_idx
     ON pool_embeddings USING hnsw (embedding halfvec_cosine_ops);
 
+-- 키워드 등록 시 보강 수집 기록 (7-2-c, pool_supplement.py). 보강한 논문은 OpenAlex 키워드가 없을 수
+-- 있어 count_by_keywords()로는 "이미 보강했는지"를 알 수 없으므로 여기에 남긴다. 키는 정규화한 텍스트라
+-- 표기만 다른 같은 키워드("RAG"/"rag")는 한 번만 수집된다. done이 30일 넘으면 다시 수집 대상이 된다.
+CREATE TABLE IF NOT EXISTS pool_supplements (
+    keyword_norm TEXT PRIMARY KEY,
+    keyword_text TEXT NOT NULL,               -- 처음 요청된 원문 (로그용)
+    status       TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'failed')),
+    requested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at   TIMESTAMPTZ,
+    finished_at  TIMESTAMPTZ,
+    fetched      INTEGER,                     -- arXiv 검색 결과 수
+    added        INTEGER,                     -- 그중 풀에 새로 들어간 논문 수
+    error        TEXT
+);
+
 -- 풀 갱신 시각 등 단일 값 메타데이터 (pool_coverage()의 updated_at).
 CREATE TABLE IF NOT EXISTS pool_meta (
     key   TEXT PRIMARY KEY,
@@ -105,3 +120,19 @@ def normalize_keyword_text(text: str) -> str:
     예: "Retrieval-Augmented  Generation" -> "retrieval augmented generation"
     """
     return _SEPARATORS.sub(" ", text.lower()).strip()
+
+
+def keyword_alias_rows(keyword_id: str, display_name: str, alternatives: list[str]):
+    """
+    OpenAlex 키워드 개체 하나의 별칭 사전 행 (alias_norm, keyword_id, is_primary).
+    사전 적재(load_pool.py)와 보강 수집(pool_supplement.py)이 같은 규칙을 쓰도록 여기 둔다.
+    slug도 별칭에 넣는다 - display_name이 "transformer models"라 slug "transformer"로만
+    들어오는 사용자 입력이 안 걸리는 경우가 있다.
+    """
+    seen = set()
+    candidates = [(display_name, True), (keyword_id, False)] + [(a, False) for a in alternatives]
+    for text, primary in candidates:
+        norm = normalize_keyword_text(text)
+        if norm and norm not in seen:
+            seen.add(norm)
+            yield (norm, keyword_id, primary)
