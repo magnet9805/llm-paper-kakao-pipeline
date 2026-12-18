@@ -23,20 +23,17 @@ request_supplement()가 돈다:
 
 import argparse
 import logging
-import re
 import threading
-import time
-import xml.etree.ElementTree as ET
 from datetime import timedelta
 
 import httpx
 from dotenv import load_dotenv
 
+import arxiv_client
 from db import get_connection
 from load_pool import (
     BATCH,
     HEADERS,
-    _clean,
     fetch_openalex_keywords,
     fetch_openalex_works,
     is_target_category,
@@ -51,13 +48,7 @@ SUPPLEMENT_MAX_RESULTS = 100              # arXiv에서 한 키워드당 가져�
 RESUPPLEMENT_AFTER = timedelta(days=30)   # 보강을 마친 키워드를 다시 보강하기까지의 기간
 STALE_JOB = timedelta(hours=1)            # pending/running이 이보다 오래되면 서버가 죽은 걸로 보고 다시 처리
 
-ARXIV_API = "https://export.arxiv.org/api/query"
-ARXIV_INTERVAL = 3.0                      # arXiv API 이용 규칙: 요청 사이 3초
-_ATOM = "{http://www.w3.org/2005/Atom}"
-_VERSION_SUFFIX = re.compile(r"v\d+$")
-
-_run_lock = threading.Lock()              # 한 프로세스 안에서는 작업자 하나만 (arXiv 3초 규칙 지키기)
-_last_arxiv_call = 0.0
+_run_lock = threading.Lock()              # 한 프로세스 안에서는 작업자 하나만
 
 
 # ---------------------------------------------------------------- 1. 판단 + 대기열
@@ -209,59 +200,25 @@ def supplement_keyword(text: str) -> tuple[int, int]:
     new = [e for e in targets if e["paper_id"] not in existing]
     if not new:
         return len(entries), 0
-
-    works, keywords = _openalex_metadata([e["paper_id"] for e in new])
-    added = _insert(new, works, keywords)
-    return len(entries), added
+    return len(entries), add_papers_to_pool(new, source="arxiv_api")
 
 
 def search_arxiv(text: str, max_results: int = SUPPLEMENT_MAX_RESULTS) -> list[dict]:
     """제목 또는 초록에 그 표현(구문)이 들어간 arXiv 논문, 관련도순."""
-    global _last_arxiv_call
     phrase = normalize_keyword_text(text).replace('"', "")
-    params = {
-        "search_query": f'ti:"{phrase}" OR abs:"{phrase}"',
-        "start": 0,
-        "max_results": max_results,
-        "sortBy": "relevance",
-    }
-    for attempt in range(3):
-        wait = ARXIV_INTERVAL - (time.monotonic() - _last_arxiv_call)
-        if wait > 0:
-            time.sleep(wait)
-        try:
-            resp = httpx.get(ARXIV_API, params=params, headers=HEADERS, timeout=60, follow_redirects=True)
-        except httpx.TransportError:
-            continue
-        finally:
-            _last_arxiv_call = time.monotonic()
-        if resp.status_code == 429 or resp.status_code >= 500:
-            time.sleep(ARXIV_INTERVAL * (attempt + 1))
-            continue
-        resp.raise_for_status()
-        return _parse_arxiv_feed(resp.text)
-    raise RuntimeError(f"arXiv API 요청 반복 실패: {text}")
+    return arxiv_client.search(f'ti:"{phrase}" OR abs:"{phrase}"', max_results)
 
 
-def _parse_arxiv_feed(xml_text: str) -> list[dict]:
-    papers = []
-    for entry in ET.fromstring(xml_text).findall(f"{_ATOM}entry"):
-        url = entry.findtext(f"{_ATOM}id") or ""
-        if "/abs/" not in url:  # 잘못된 쿼리면 오류 설명이 entry 하나로 온다
-            continue
-        abstract = _clean(entry.findtext(f"{_ATOM}summary") or "")
-        if not abstract:
-            continue
-        papers.append({
-            # "http://arxiv.org/abs/2402.01528v4" -> "2402.01528" (풀의 paper_id 체계: 버전 없는 ID)
-            "paper_id": _VERSION_SUFFIX.sub("", url.split("/abs/", 1)[1]),
-            "title": _clean(entry.findtext(f"{_ATOM}title") or ""),
-            "abstract": abstract,
-            "categories": [c.get("term") for c in entry.findall(f"{_ATOM}category")],
-            # published = v1 제출 시각 - 사전 적재(load_pool filter)의 versions[0].created와 같은 기준
-            "published_date": (entry.findtext(f"{_ATOM}published") or "")[:10] or None,
-        })
-    return papers
+def add_papers_to_pool(papers: list[dict], source: str) -> int:
+    """
+    arXiv 메타데이터(arxiv_client.parse_feed 형식) 논문들을 OpenAlex 키워드와 함께 풀에 넣는다.
+    이미 풀에 있는 논문은 건너뛴다. 반환: 새로 들어간 논문 수. 임베딩은 하지 않는다(대기열).
+    보강 수집(source='arxiv_api')과 7-3 발송 논문·레퍼런스 적재(paper_prep.py)가 같이 쓴다.
+    """
+    if not papers:
+        return 0
+    works, keywords = _openalex_metadata([p["paper_id"] for p in papers])
+    return _insert(papers, works, keywords, source)
 
 
 def _openalex_metadata(paper_ids: list[str]) -> tuple[dict[str, dict], list[dict]]:
@@ -303,7 +260,7 @@ def _openalex_metadata(paper_ids: list[str]) -> tuple[dict[str, dict], list[dict
     return works, keywords
 
 
-def _insert(papers: list[dict], works: dict[str, dict], keywords: list[dict]) -> int:
+def _insert(papers: list[dict], works: dict[str, dict], keywords: list[dict], source: str) -> int:
     """한 트랜잭션으로 논문 + 새 키워드/별칭 + 논문-키워드를 넣는다. 반환: 새로 들어간 논문 수."""
     added = 0
     with get_connection() as conn, conn.cursor() as cur:
@@ -322,10 +279,10 @@ def _insert(papers: list[dict], works: dict[str, dict], keywords: list[dict]) ->
             cur.execute(
                 """
                 INSERT INTO pool_papers (paper_id, openalex_id, title, abstract, categories, published_date, source)
-                VALUES (%s, %s, %s, %s, %s, %s, 'arxiv_api')
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT DO NOTHING
                 """,
-                (p["paper_id"], oa_id, p["title"], p["abstract"], p["categories"], p["published_date"]),
+                (p["paper_id"], oa_id, p["title"], p["abstract"], p["categories"], p["published_date"], source),
             )
             if cur.rowcount:
                 added += 1
