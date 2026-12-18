@@ -125,8 +125,44 @@ FastAPI, Docker, MCP, LangGraph/LangChain, RAGAS, AWS, vLLM, A2A
        - 테스트: "agent2agent protocol"(사전에 없음) arXiv 7편 중 2편 추가, "LLM personas"(풀 29편) 64편 중
          13편 추가(그중 9편 OpenAlex 키워드 연결), "speculative decoding"(748편)은 대상 아님, 재요청 시 30일
          규칙으로 건너뜀, embed-queue로 대기열 0 확인.
-   - [ ] 7-3. 발송 파이프라인을 "발송 결정(새벽)"과 "발송(아침)"으로 분리 + 발송 결정 시
-     전문·레퍼런스 수집, 레퍼런스 중요도 계산, 브리핑 생성 (비동기)
+   - [x] 7-3. 발송 파이프라인을 "발송 결정(새벽)"과 "발송(아침)"으로 분리 + 발송 결정 시
+     전문·레퍼런스 수집, 레퍼런스 중요도 계산, 브리핑 생성 (비동기) - 완료 (2026-12-18)
+     - 구성: `dispatch.py`(decide / prepare / deliver / status CLI + 함수), `paper_prep.py`(논문 1편 자료 준비),
+       `fulltext.py`(전문 수집·청킹), `briefing.py`(Gemini 브리핑), `arxiv_client.py`(arXiv 요청 공통 창구 -
+       요청 간 3초 규칙을 한 곳에서 지킴, `pool_supplement.py`도 이걸 쓰도록 바꿈).
+     - 테이블: `send_plans`(db.py, 사용자별 보낼 예정 목록 planned/sent/failed), `paper_materials`(논문별 150자
+       요약·브리핑·전문 상태), `fulltext_chunks`(전문 청크 + halfvec 임베딩 + tsvector), `paper_references`
+       (레퍼런스 + 중요도 항목별 값) - 모두 pool_db.py/db.py SCHEMA.
+     - decide: HF Daily Papers를 한 번 받아 사용자별로 필터 -> 3편을 `send_plans`에 planned로 넣음 (sent_papers와
+       아직 안 보낸 planned는 제외) -> 150자 요약은 **논문 단위로 1번만** 만들어 paper_materials에 저장 (예전에는
+       같은 논문도 사용자마다 따로 요약했음). 발송 논문도 공용 풀에 넣는다(arXiv 메타데이터, source='arxiv_api').
+     - prepare (논문 1편, 단계별 저장이라 실패해도 다음 실행이 이어감): 전문(arXiv HTML -> ar5iv -> PDF 텍스트) ->
+       Semantic Scholar 레퍼런스(arXiv에 있는 건 풀에 source='reference'로 추가) -> 중요도 -> 중요도 상위
+       **5편**(사용자 결정)의 전문(전문 없는 레퍼런스는 건너뛰고 다음 순위, 최대 10편 시도) -> 브리핑(Gemini 1회).
+       이미 전문을 시도한 논문은 다시 수집하지 않는다(`paper_materials.fulltext_source`).
+     - deliver: planned를 사용자별로 카카오 발송 -> sent + sent_papers 기록. 자료 준비가 덜 끝나도 보낸다.
+       요약이 없으면(무료 한도 초과) 다시 시도하고, 그래도 없으면 planned로 남겨 다음 deliver에서 보낸다.
+     - `POST /api/send-now`는 이제 그 사용자 한 명에 대해 `dispatch.decide` -> `dispatch.deliver`를 하고, 응답 뒤
+       `dispatch.prepare`를 백그라운드로 돌린다 (`pipeline_graph.run_pipeline`은 이제 main.py/evaluator.py만 씀).
+       async가 아닌 일반 함수로 바꿈 - 동기 I/O가 이벤트 루프를 막지 않게 FastAPI 스레드풀에서 돈다.
+     - 결정 사항 (2026-12-18 사용자): HTML 전문이 없으면 GROBID 대신 **pypdf로 PDF 텍스트 추출**(섹션 없음, 길이로
+       청킹). 중요도 "문맥 표현"은 **규칙 기반** - 인용 문장에 build on/based on/extend/following/inspired by 등이
+       있으면 20, Semantic Scholar intents에 methodology면 10, 나머지 0 (`paper_prep.DIRECT_BASIS`).
+     - isInfluential "알 수 없음" 판정: Semantic Scholar가 아직 계산하지 않은 신규 논문은 레퍼런스가 전부 false로
+       온다 -> **한 레퍼런스도 true가 아니면 알 수 없음으로 보고** 95/55 환산 (`is_influential` NULL로 저장).
+     - 청킹: 최상위 섹션 경계, 하위 섹션 제목에서 새 청크, 표(캡션+행 " | ")·그림 캡션은 앞 문단 청크에 붙임,
+       수식은 MathML 대신 LaTeX `alttext`, 약 1500자 목표, 참고문헌 제외. 청크 임베딩 입력은 "섹션. 본문".
+     - arXiv에 없는 레퍼런스(학술지 논문 등)는 풀에 못 넣지만(paper_id가 arXiv ID 체계) `paper_references`에
+       제목·S2 초록·인용 문맥을 남긴다 (`ref_paper_id` NULL).
+     - 테스트 (2402.01528 "Decoding Speculative Decoding"): 전문 42청크, 레퍼런스 54편(풀 31편), 중요도 상위 =
+       Online Speculative Decoding / Chen et al. / Leviathan et al. (원조 논문들이 위로 옴), 레퍼런스 전문 5편,
+       브리핑은 수치·모델명 포함 구체적. 로컬 CPU에서 약 7분(전문 6편 362청크 임베딩이 대부분).
+       decide/deliver는 테스트 날짜 + 가짜 발송 함수로 확인 (중복 없이 추가 결정, 재발송 없음).
+     - 확인된 한계: Semantic Scholar에 arXiv ID가 빠진 레퍼런스(예: SpecInfer)는 전문 수집 대상에서 빠짐.
+       제목에 dataset/benchmark가 없는 벤치마크 논문(예: MMLU "Measuring Massive Multitask...")은 감점 안 됨.
+       S2 API 키 없이 공용 한도로 쓰는 중 - 429가 잦아지면 `.env`에 `S2_API_KEY`(무료 신청)를 넣으면 쓰도록 해둠.
+     - 에이전트(7-4)용 접근 함수(브리핑·레퍼런스·청크 검색)는 아직 없다 - `paper_pool.py`에 추가하고
+       `docs/paper_pool_interface.md`에서 팀원과 합의할 것.
    - [ ] 7-4. 논문 분석 에이전트 / RAG 에이전트 (섹션 청킹, 하이브리드 검색: 벡터 + BM25 + RRF)
    - [ ] 7-5. 라우터 + 통합 에이전트를 LangGraph로 연결 + "AI와 함께 읽기" UI/API
      (카카오 메시지의 링크로 웹 페이지 진입)
@@ -287,6 +323,10 @@ POST   /api/keyword-chat                           # LLM 대화형 키워드 찾
 
 지금은 마이페이지의 "지금 논문 받아보기" 버튼으로 수동 트리거해야 한다. 매일 자동
 실행되는 스케줄링은 로드맵 8번(AWS EventBridge/ECS)에서 붙일 예정.
+
+> **7-3 이후**: send-now는 `pipeline_graph.run_pipeline()` 대신 `dispatch.decide` -> `dispatch.deliver`를
+> 쓴다 (발송 결정/발송 분리, 요약은 논문 단위로 1번). 아래 `_clusters_from_keyword_groups()`는
+> `dispatch.clusters_from_keyword_groups()`로 옮겨졌다. 자세한 건 로드맵 7-3 항목.
 
 `_clusters_from_keyword_groups()`는 `is_active=False`로 꺼둔 그룹을 클러스터 구성에서
 제외한다 - 관심 키워드로 등록은 해뒀지만 오늘은 다른 그룹의 논문만 받고 싶은 경우를 위한
@@ -887,7 +927,8 @@ Gemini 무료 티어 할당량이 유한하므로("LLM 모델 선택" 섹션 참
   - `normalize_keywords()` 결과가 빈 리스트(별칭 사전에 없음)이거나 `count_by_keywords([...]) < 50`이면 대상.
   - 50의 근거: RAG 에이전트가 최종 5~8편을 고르려면 벡터·BM25가 고를 여지가 있는 후보가 필요함.
     상수(`POOL_MIN_PAPERS_PER_KEYWORD`)로 두고 7-4 품질 보며 조정.
-- 중요 레퍼런스 상위 n편의 n, RRF 상위 개수(5~8 잠정)
+- ~~중요 레퍼런스 상위 n편의 n~~ -> **5편으로 확정 (2026-12-18, 사용자 결정)** (`paper_prep.REF_FULLTEXT_TOP`).
+- RRF 상위 개수(5~8 잠정)
 - 검색 실패 쿼리 -> 수집 연결 (검토 중): 검색에 실패한 질문의 라우터 `keywords`를 기록하고,
   자주 실패하는 주제(서로 다른 사용자 N명 이상, 최근 M일 이내)를 야간 보강 수집 대기열로 넘겨
   풀이 실제 수요에 맞춰 채워지게 하는 방안. 기록용 DB를 따로 둘지 고민 중. 실패 쿼리는 자연어라
@@ -906,8 +947,9 @@ Gemini 무료 티어 할당량이 유한하므로("LLM 모델 선택" 섹션 참
 
 2-1~2-5, 3(Docker 컨테이너화), 4(MCP 서버 분리), 5(LangGraph 그래프화),
 6(요약 품질 평가 - ragas 대신 evaluator.py 직접 구현)까지 완료됨. 7-1(공용 논문 풀 사전 적재 +
-`paper_pool.py` 접근 함수)와 7-2(초록 임베딩 106만 편 + 키워드 등록 시 보강 수집)도 완료됐다.
-다음은 7-3(발송 결정/발송 분리 + 전문·레퍼런스 수집, 중요도, 브리핑)이며, 시작 전에 미결 사항 중
-"중요 레퍼런스 상위 n편의 n"을 사용자와 정해야 한다. 7번을 마친 뒤 AWS 배포 + 스케줄링은
+`paper_pool.py` 접근 함수), 7-2(초록 임베딩 106만 편 + 키워드 등록 시 보강 수집), 7-3(발송 결정/자료 준비/
+발송 분리 + 전문·레퍼런스·중요도·브리핑)도 완료됐다. 다음은 7-4(논문 분석 에이전트 / RAG 에이전트)이며,
+에이전트 쪽은 팀원 담당이라 DB 쪽은 에이전트가 쓸 접근 함수(브리핑·레퍼런스 조회, 청크/풀 하이브리드 검색)를
+`docs/paper_pool_interface.md`에서 먼저 합의하고, BM25 구현 방식(미결 사항)을 정해야 한다. 7번을 마친 뒤 AWS 배포 + 스케줄링은
 그 다음(8번)에 한다. 7번의 "미결 사항"에 걸리는 부분은 구현 전에 사용자에게 먼저 확인할 것.
 진행하기 전에 이 파일의 로드맵 체크리스트를 업데이트해서 어디까지 했는지 계속 반영할 것.
