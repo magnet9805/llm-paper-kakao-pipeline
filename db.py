@@ -64,6 +64,26 @@ CREATE TABLE IF NOT EXISTS sent_papers (
     sent_at TIMESTAMP NOT NULL DEFAULT now(),
     UNIQUE (user_id, hf_id)
 );
+
+-- 7-3: 발송 결정(새벽)과 발송(아침)을 나누면서 생긴 "보낼 예정" 목록 (dispatch.py).
+-- decide가 사용자별로 보낼 논문을 정해 planned로 넣고, deliver가 카카오로 보낸 뒤 sent로 바꾸고
+-- sent_papers에도 기록한다. 요약·브리핑은 사용자와 무관하므로 paper_materials(pool_db.py)에 논문 단위로 둔다.
+CREATE TABLE IF NOT EXISTS send_plans (
+    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id          BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    plan_date        DATE NOT NULL,           -- 발송 결정을 한 날 = 아침에 보낼 날
+    hf_id            TEXT NOT NULL,           -- arXiv ID (paper_materials.paper_id와 같은 체계)
+    rank             INTEGER NOT NULL,        -- 이 사용자에게 보낼 순서
+    title            TEXT NOT NULL,
+    url              TEXT NOT NULL,
+    matched_clusters TEXT[] NOT NULL,         -- 매칭된 키워드 그룹 제목 (카카오 메시지 머리말)
+    status           TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'sent', 'failed')),
+    sent_at          TIMESTAMP,
+    error            TEXT,
+    created_at       TIMESTAMP NOT NULL DEFAULT now(),
+    UNIQUE (user_id, plan_date, hf_id)
+);
+CREATE INDEX IF NOT EXISTS send_plans_date_status_idx ON send_plans (plan_date, status);
 """
 
 
@@ -302,6 +322,68 @@ def get_sent_paper_ids(user_id: int) -> set:
             "SELECT hf_id FROM sent_papers WHERE user_id = %s", (user_id,)
         ).fetchall()
         return {row["hf_id"] for row in rows}
+
+
+def list_user_ids() -> list[int]:
+    """발송 결정(dispatch.decide)이 돌 대상 - 가입한 모든 사용자."""
+    with get_connection() as conn:
+        return [r["id"] for r in conn.execute("SELECT id FROM users ORDER BY id")]
+
+
+def get_planned_paper_ids(user_id: int) -> set:
+    """아직 발송하지 않은(planned) 예정 논문 - 다음 결정에서 같은 논문을 또 고르지 않게 seen에 더한다."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT hf_id FROM send_plans WHERE user_id = %s AND status = 'planned'", (user_id,)
+        ).fetchall()
+        return {row["hf_id"] for row in rows}
+
+
+def add_send_plans(user_id: int, plan_date, papers: list[dict]) -> int:
+    """papers: [{hf_id, title, url, matched_clusters}] 순서대로. 반환: 새로 추가된 개수."""
+    added = 0
+    with get_connection() as conn, conn.cursor() as cur:
+        start = cur.execute(
+            "SELECT coalesce(max(rank), 0) AS r FROM send_plans WHERE user_id = %s AND plan_date = %s",
+            (user_id, plan_date),
+        ).fetchone()["r"]
+        for i, p in enumerate(papers, 1):
+            cur.execute(
+                """
+                INSERT INTO send_plans (user_id, plan_date, hf_id, rank, title, url, matched_clusters)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, plan_date, hf_id) DO NOTHING
+                """,
+                (user_id, plan_date, p["hf_id"], start + i, p["title"], p["url"], p["matched_clusters"]),
+            )
+            added += cur.rowcount
+    return added
+
+
+def list_send_plans(plan_date, status: str | None = None, user_ids: list[int] | None = None) -> list[dict]:
+    query = "SELECT * FROM send_plans WHERE plan_date = %s"
+    params: list = [plan_date]
+    if status:
+        query += " AND status = %s"
+        params.append(status)
+    if user_ids is not None:
+        query += " AND user_id = ANY(%s)"
+        params.append(user_ids)
+    with get_connection() as conn:
+        return conn.execute(query + " ORDER BY user_id, rank", params).fetchall()
+
+
+def set_send_plan_status(plan_ids: list[int], status: str, error: str | None = None) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE send_plans
+            SET status = %s, error = %s,
+                sent_at = CASE WHEN %s = 'sent' THEN now() ELSE sent_at END
+            WHERE id = ANY(%s)
+            """,
+            (status, error, status, plan_ids),
+        )
 
 
 def mark_papers_sent(user_id: int, hf_ids: list[str]) -> None:

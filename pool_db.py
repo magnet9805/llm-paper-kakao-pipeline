@@ -96,6 +96,62 @@ CREATE TABLE IF NOT EXISTS pool_supplements (
     error        TEXT
 );
 
+-- ---------------------------------------------------------------- 7-3: 발송 논문 자료 (paper_prep.py)
+-- 사용자와 무관한 논문 단위 자료라 같은 논문을 여러 사용자가 받아도 한 번만 만든다.
+-- 사용자와 논문의 연결은 send_plans / sent_papers(db.py)가 맡는다.
+
+-- 논문별 준비 상태 + 150자 요약(카카오 메시지용) + 브리핑("AI와 함께 읽기" 답변 자료용).
+-- 발송 논문뿐 아니라 전문을 수집한 중요 레퍼런스도 행을 가진다(fulltext_source만 채워짐) -
+-- "이미 같은 논문의 전문 청크가 있으면 다시 수집하지 않는다"를 fulltext_source로 판단한다.
+CREATE TABLE IF NOT EXISTS paper_materials (
+    paper_id        TEXT PRIMARY KEY REFERENCES pool_papers(paper_id) ON DELETE CASCADE,
+    summary         TEXT,                     -- summarizer.py 150자 요약 (발송 논문만)
+    briefing        JSONB,                    -- {"problem","method","contribution","limitations"} (발송 논문만)
+    fulltext_source TEXT CHECK (fulltext_source IN ('arxiv_html', 'ar5iv', 'pdf', 'none')),  -- NULL = 아직 시도 안 함
+    refs_fetched_at TIMESTAMPTZ,              -- 레퍼런스 수집·중요도 계산을 마친 시각 (발송 논문만)
+    prepared_at     TIMESTAMPTZ,              -- 발송 논문 자료 준비(전문+레퍼런스+브리핑)를 마친 시각
+    error           TEXT,                     -- 마지막 준비 실패 사유
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 전문 청크 (발송 논문 + 중요 레퍼런스 상위 5편). 공용 풀(초록)과 섞지 않고 논문별로 따로 둔다 -
+-- 섞으면 청크가 많은 논문이 검색 상위를 독식한다 (CLAUDE.md "공용 풀 검색은 2단계로").
+-- 섹션 경계에서 나누고 표·수식은 주변 문단과 같은 청크에 둔다 (fulltext.py).
+CREATE TABLE IF NOT EXISTS fulltext_chunks (
+    paper_id    TEXT NOT NULL REFERENCES pool_papers(paper_id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    section     TEXT,                         -- 최상위 섹션 제목 ("3 Method"). PDF에서 뽑은 청크는 NULL
+    content     TEXT NOT NULL,
+    embedding   halfvec(384) NOT NULL,        -- embeddings.document_text(section, content)
+    search_tsv  tsvector GENERATED ALWAYS AS (
+                    to_tsvector('english', coalesce(section, '') || ' ' || content)
+                ) STORED,
+    PRIMARY KEY (paper_id, chunk_index)
+);
+CREATE INDEX IF NOT EXISTS fulltext_chunks_search_tsv_idx ON fulltext_chunks USING GIN (search_tsv);
+-- 벡터 검색은 항상 paper_id로 범위를 좁혀서(논문 하나 안에서 수십~수백 행) 하므로 HNSW 없이 PK로 충분하다.
+
+-- 발송 논문 -> 레퍼런스 관계 + 중요도 (Semantic Scholar /references, 점수표는 CLAUDE.md).
+-- arXiv에 없는 레퍼런스(학술지 논문 등)도 남긴다 - 풀에는 못 넣지만(paper_id가 arXiv ID 체계) 제목·초록·
+-- 인용 문맥은 답변 자료로 쓸 수 있다. 그런 행은 ref_paper_id가 NULL이다.
+CREATE TABLE IF NOT EXISTS paper_references (
+    paper_id       TEXT NOT NULL REFERENCES pool_papers(paper_id) ON DELETE CASCADE,  -- 발송 논문
+    ref_key        TEXT NOT NULL,             -- Semantic Scholar paperId (없으면 "title:" + 정규화 제목)
+    ref_paper_id   TEXT REFERENCES pool_papers(paper_id) ON DELETE SET NULL,          -- 풀에 있으면 arXiv ID
+    title          TEXT NOT NULL,
+    abstract       TEXT,                      -- Semantic Scholar 초록 (라이선스상 비어 있는 경우 많음)
+    is_influential BOOLEAN,                   -- NULL = 이 논문에 대해 아직 계산 안 된 것으로 판단 (95/55 환산)
+    mention_count  INTEGER NOT NULL,          -- 인용 문맥 수
+    contexts       TEXT[] NOT NULL,           -- 본문에서 이 레퍼런스를 인용한 문장들
+    intents        TEXT[] NOT NULL,           -- Semantic Scholar 인용 의도 (background/methodology/result)
+    context_score  INTEGER NOT NULL,          -- 20 직접 기반 / 10 방법론 사용 / 0 비교·배경
+    similarity     REAL,                      -- 발송 논문과의 코사인 유사도 (초록 임베딩)
+    importance     REAL NOT NULL,
+    PRIMARY KEY (paper_id, ref_key)
+);
+CREATE INDEX IF NOT EXISTS paper_references_importance_idx
+    ON paper_references (paper_id, importance DESC);
+
 -- 풀 갱신 시각 등 단일 값 메타데이터 (pool_coverage()의 updated_at).
 CREATE TABLE IF NOT EXISTS pool_meta (
     key   TEXT PRIMARY KEY,

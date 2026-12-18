@@ -21,26 +21,22 @@ from pydantic import BaseModel
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import RedirectResponse
 
+import dispatch
 from db import (
     add_keyword,
     create_keyword_group,
     delete_keyword,
     delete_keyword_group,
-    get_sent_paper_ids,
     get_user,
     init_db,
     list_keyword_groups,
-    mark_papers_sent,
     set_keyword_group_active,
     update_keyword_group_title,
     upsert_user,
 )
-from kakao_sender import refresh_user_access_token, send_papers
 from keyword_chat import chat_turn
-from pipeline_graph import run_pipeline
 from pool_db import init_pool_db
 from pool_supplement import request_supplement
-from summarizer import SummaryQuotaExceededError
 
 load_dotenv()
 
@@ -263,7 +259,7 @@ async def update_keyword_group_active_endpoint(
     """
     그룹별 발송 on/off 토글. 마이페이지 카드의 스위치를 눌렀을 때 호출된다.
     꺼둔(is_active=False) 그룹은 그룹/키워드 자체는 그대로 남지만, /api/send-now가
-    클러스터를 구성할 때 제외된다 (_clusters_from_keyword_groups 참고).
+    클러스터를 구성할 때 제외된다 (dispatch.clusters_from_keyword_groups 참고).
     """
     updated = set_keyword_group_active(user_id, group_id, body.is_active)
     if not updated:
@@ -312,72 +308,33 @@ async def delete_keyword_endpoint(keyword_id: int, user_id: int = Depends(requir
     return {"ok": True}
 
 
-TOP_N_CANDIDATES = 30  # HF Daily Papers에서 볼 상위 후보 개수 (main.py와 동일한 값)
-PAPERS_PER_SEND = 3  # 한 번에 보낼 논문 개수
-
-
-def _clusters_from_keyword_groups(groups: list[dict]) -> dict[str, list[str]]:
-    """
-    DB의 키워드 그룹들을 collector.filter_by_keywords()(pipeline_graph.py의 filter
-    노드가 호출)가 이해하는 "클러스터" 형태로 바꾼다. 그룹 하나 = 클러스터 하나로
-    취급하고(그룹 제목을 그대로 클러스터 이름으로 씀), 그룹 내 키워드는 collector.py의
-    기존 방식대로 OR 매칭(하나만 걸려도 통과)되게 소문자 리스트로 넘긴다. 여러
-    그룹(클러스터)에 걸리는 논문일수록 filter_by_keywords 내부 로직이 알아서
-    우선순위를 준다.
-
-    is_active=False로 꺼둔 그룹은 여기서 제외한다 - 키워드로 등록은 해뒀지만
-    오늘은 다른 관심 그룹의 논문만 받고 싶은 경우를 위한 발송 on/off 기능.
-    """
-    return {
-        g["title"]: [kw["text"].lower() for kw in g["keywords"]]
-        for g in groups
-        if g["keywords"] and g.get("is_active", True)
-    }
-
-
 @app.post("/api/send-now")
-async def send_now_endpoint(user_id: int = Depends(require_login)):
+def send_now_endpoint(background_tasks: BackgroundTasks, user_id: int = Depends(require_login)):
     """
-    지금 이 사용자의 관심 키워드에 맞는 논문을 수집 -> 요약 -> 카카오톡 발송까지
-    수동으로 한 번에 트리거하는 API (마이페이지의 "지금 보내기" 버튼에서 호출).
+    이 사용자 한 명에 대해 발송 결정 -> 발송을 지금 바로 실행한다 (마이페이지의 "지금 보내기" 버튼).
+    매일 자동 실행(새벽 decide+prepare, 아침 deliver)과 같은 dispatch.py 함수를 쓴다 (로드맵 7-3) -
+    예전처럼 결정과 발송을 한 번에 하되, send_plans를 거치므로 새벽에 이미 정해둔 미발송 논문이
+    있으면 그것도 같이 보낸다. "AI와 함께 읽기" 자료(전문·레퍼런스·브리핑)는 응답 뒤 백그라운드로 만든다.
 
-    main.py(개인용 스크립트)와 같은 pipeline_graph.run_pipeline()/kakao_sender를
-    그대로 재사용하되, 클러스터는 이 사용자가 등록한 키워드 그룹으로, 카카오 토큰은
-    이 사용자의 DB 레코드로, 중복 방지는 이 사용자의 발송 이력(sent_papers)으로
-    바꿔치기한 것 - "사용자별 키워드로 파라미터화"의 핵심이 이 함수다.
-
-    자동 스케줄링(매일 정해진 시각에 알아서 실행)은 아직 없다 - 로드맵 8번
-    (AWS EventBridge)에서 붙일 예정이고, 그때까지는 이 API를 직접 호출해야 한다.
+    async가 아닌 일반 함수로 둔 이유: HF/카카오/Gemini 호출이 모두 동기 I/O라, async로 두면
+    이벤트 루프를 막아 그동안 다른 요청을 못 받는다. 일반 함수는 FastAPI가 스레드풀에서 돌린다.
     """
-    user = get_user(user_id)
-    groups = list_keyword_groups(user_id)
-    clusters = _clusters_from_keyword_groups(groups)
-    if not clusters:
-        raise HTTPException(
-            status_code=400, detail="발송이 켜져 있는 관심 키워드 그룹이 없습니다."
-        )
+    decided = dispatch.decide(user_ids=[user_id])
+    if user_id in decided["no_groups"]:
+        raise HTTPException(status_code=400, detail="발송이 켜져 있는 관심 키워드 그룹이 없습니다.")
 
-    seen_ids = get_sent_paper_ids(user_id)
-    try:
-        result = run_pipeline(
-            top_n=TOP_N_CANDIDATES, clusters=clusters, seen_ids=seen_ids, papers_per_send=PAPERS_PER_SEND
-        )
-    except SummaryQuotaExceededError:
-        # 기본 모델(Flash-Lite)과 대체 모델(Gemma 4) 모두 무료 티어 일일 한도를 넘긴 경우라,
-        # 500 에러로 그냥 터뜨리지 않고 사용자가 이해할 수 있는 메시지로 바꿔준다.
+    delivered = dispatch.deliver(user_ids=[user_id])
+    if user_id in delivered["failed"]:
+        raise HTTPException(status_code=502, detail="카카오톡 발송에 실패했습니다.")
+    sent = delivered["sent"].get(user_id, [])
+    if not sent and delivered["waiting_summary"]:
+        # 기본 모델(Flash-Lite)과 대체 모델(Gemma 4) 모두 무료 티어 일일 한도를 넘긴 경우.
+        # 결정된 논문은 planned로 남아 다음 발송 때 나간다.
         raise HTTPException(
             status_code=429, detail="오늘 요약 가능 횟수를 다 썼어요. 내일 다시 시도해주세요."
         )
-    summarized = result["summarized_papers"]
-
-    if not summarized:
-        return {"sent": 0, "papers": []}
-
-    access_token = refresh_user_access_token(user)
-    send_papers(summarized, access_token)
-    mark_papers_sent(user_id, [p["hf_id"] for p in summarized])
-
-    return {"sent": len(summarized), "papers": [p["title"] for p in summarized]}
+    background_tasks.add_task(dispatch.prepare)
+    return {"sent": len(sent), "papers": sent}
 
 
 class ChatMessage(BaseModel):
