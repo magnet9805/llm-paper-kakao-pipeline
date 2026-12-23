@@ -63,20 +63,106 @@ FastAPI, Docker, MCP, LangGraph/LangChain, RAGAS, AWS, vLLM, A2A
 6. [x] RAGAS로 요약 품질 평가 하네스 구축 (실제로는 ragas 패키지를 포기하고 직접
    구현 - 아래 "요약 품질 평가" 섹션 참고)
 7. [ ] AI와 함께 읽기 - 공용 논문 풀 + RAG/멀티에이전트 질의응답 (아래 "AI와 함께 읽기" 섹션 참고)
-   - [ ] 7-1. 공용 논문 풀 사전 적재 (Kaggle arXiv dump 중 OpenAlex에 있는 논문, 제목+초록+OpenAlex 키워드)
+   - [x] 7-1. 공용 논문 풀 사전 적재 (Kaggle arXiv dump 중 OpenAlex에 있는 논문, 제목+초록+OpenAlex 키워드)
      + OpenAlex 키워드 기반 별칭 사전 구축 (아래 "7-1 진행 상황" 참고)
      - [x] 7-1-a. OpenAlex 샘플 검증 (일치율, `display_name_alternatives` 존재, 과금 구조)
-     - [x] 7-1-b. 접근 함수 인터페이스 초안 (`docs/paper_pool_interface.md`) - 팀원 합의 대기
+     - [x] 7-1-b. 접근 함수 인터페이스 초안 (`docs/paper_pool_interface.md`) - 초안 그대로 합의됨 (v1.0)
      - [x] 7-1-c. docker-compose에 PostgreSQL+pgvector 추가 + 풀 스키마 (`pool_db.py`)
-     - [ ] 7-1-d. 적재 스크립트 `load_pool.py` (filter -> openalex -> keywords -> load, 재개 가능) -
-       495편 샘플로 전 단계 검증 완료(재실행해도 중복 없음, 별칭 조회·전문 검색 확인).
-       전체 OpenAlex 조회 진행 중 (하루 예산 $1이라 이틀에 나눠 실행) -> 이후 keywords, load
-     - [ ] 7-1-e. `paper_pool.py` 구현 (인터페이스 합의 후)
-     - [ ] 7-1-f. 기존 SQLite 테이블(users 등)을 PostgreSQL로 이전 (별도 커밋)
-   - [ ] 7-2. 키워드 추가 시 풀 검색 + 결과가 적으면 보강 수집 (메타데이터 먼저 저장,
+     - [x] 7-1-d. 적재 스크립트 `load_pool.py` (filter -> openalex -> keywords -> load, 재개 가능) -
+       전체 적재 완료 (2026-11-26): 논문 1,058,855편(1990-01 ~ 2026-11), OpenAlex 키워드 391,980개,
+       별칭 1,531,700행, 논문-키워드 7,000,185행. OpenAlex 비용 총 약 $1.48(2일).
+       OpenAlex 일치 1,060,382편 중 1,328편은 다른 arXiv 논문과 같은 OpenAlex work로 합쳐져 있어
+       `openalex_id UNIQUE`에 걸려 빠짐 (0.1%, 의도적으로 둠).
+       `load`는 COPY 이후 최종 INSERT까지 수 분 걸리므로 그동안 Docker Desktop을 끄지 말 것
+       (한 트랜잭션이라 끊기면 전부 롤백되고, 재실행하면 된다).
+       확인된 한계: `ts_rank`가 상위 결과에 거의 같은 점수(1.0)를 줘서 순위 변별력이 약함 -> 7-4 BM25
+       결정 때 반영. 별칭 "rag"가 region-adjacency-graph에도 걸리는 식의 모호성 존재(설계대로).
+     - [x] 7-1-e. `paper_pool.py` 구현 - get_paper(s), normalize_keywords, find_candidates,
+       count_by_keywords, pool_coverage (search_text/search_vector는 7-2/7-4에서 추가). 실제 풀에서
+       호출당 약 20~300ms. `find_candidates`는 캐시가 빈 첫 조회가 1~6초 걸려서
+       `paper_keywords (keyword_id) INCLUDE (paper_id, score)` 커버링 인덱스로 바꿔 index-only scan으로
+       처리함 (행이 논문 순서로 적재돼 같은 키워드 행이 테이블 곳곳에 흩어져 있었던 게 원인).
+     - [x] 7-1-f. 기존 SQLite 테이블(users 등)을 PostgreSQL로 이전 (`db.py` 전 함수 테스트,
+       로컬 uvicorn·Docker web 컨테이너 기동 확인. 카카오 로그인 실제 플로우는 브라우저 확인 필요)
+   - [x] 7-2. 키워드 추가 시 풀 검색 + 결과가 적으면 보강 수집 (메타데이터 먼저 저장,
      임베딩은 대기열 -> 야간 일괄 처리)
-   - [ ] 7-3. 발송 파이프라인을 "발송 결정(새벽)"과 "발송(아침)"으로 분리 + 발송 결정 시
-     전문·레퍼런스 수집, 레퍼런스 중요도 계산, 브리핑 생성 (비동기)
+     - [x] 7-2-a. 임베딩 기반 마련: `embeddings.py`(모델·입력 규칙·fastembed 계산), `pool_embeddings`
+       테이블(halfvec(384) + HNSW, 이 테이블에 행이 없는 논문 = 임베딩 대기열), `embed_pool.py import`
+       (Kaggle 결과 적재 -> HNSW 재생성 -> 20편을 fastembed로 다시 계산해 코사인 0.99 미만이 절반 넘으면 실패).
+       300편 리허설로 적재·검증·벡터 검색 확인 후 리허설 데이터는 비움.
+     - [x] 7-2-b. 최초 106만 편 일괄 임베딩 - `notebooks/kaggle_embed_pool.py`를 Kaggle GPU에서 실행
+       (사용자가 실행) -> 결과 2개 파일을 `data/pool_build/`에 두고 `uv run python embed_pool.py import`.
+       완료 (2026-12-04): 풀 1,058,855편 전부 임베딩(대기열 0), COPY 87초 + HNSW 생성 305초, verify 20편
+       코사인 1.0000. 풀 전체 벡터 검색 쿼리당 약 15~22ms.
+       Kaggle 함정: 노트북 Internet을 켜야 모델을 받고(전화번호 인증 필요), 대화형 세션 대신 Save Version
+       (Save & Run All)으로 돌려야 결과가 노트북 페이지 Output 탭에 남는다.
+       HNSW 병렬 빌드는 `maintenance_work_mem`만큼 `/dev/shm`을 써서 Docker 기본 64MB로는 실패한다 ->
+       docker-compose `db`에 `shm_size: 3gb` 추가 (8번 RDS에서는 해당 없음, EC2+compose면 그대로 필요).
+     - [x] 7-2-c. 키워드 등록 시 키워드별 풀 검색 + 50편 미만이면 arXiv API 보강 수집 + 야간 대기열 임베딩
+       (`pool_supplement.py`, `embed_pool.py embed-queue`). 확정된 규칙 (2026-12-14, 사용자 결정):
+       - 흐름: `POST /api/keyword-groups`, `POST /api/keyword-groups/{id}/keywords`가 응답한 **뒤**
+         FastAPI `BackgroundTasks`로 `request_supplement(keywords)` 실행 (사용자는 기다리지 않음, 실패해도 등록엔 영향 없음).
+       - 판단: 키워드별로 별칭 사전에 없거나 `count_by_keywords < 50`이면 대상. `pool_supplements` 테이블
+         (키 = `normalize_keyword_text` 결과)에 기록하고, **보강을 마친 키워드는 30일 지나야 다시 수집**한다.
+         이 기록이 필요한 이유: 보강 논문은 OpenAlex 키워드가 없을 수 있어 `count_by_keywords`가 안 늘어서,
+         기록이 없으면 등록할 때마다 다시 수집하게 된다.
+       - 수집: arXiv API `ti:"구문" OR abs:"구문"` 관련도순 **100편**(요청 1회, 요청 간 3초 규칙) -> CS/AI
+         카테고리(`load_pool.is_target_category`)이고 풀에 없는 논문만 `source='arxiv_api'`로 적재.
+       - 키워드 연결: 새 논문을 OpenAlex에서 조회해 키워드를 붙이고(처음 보는 키워드는 별칭 사전에도 추가),
+         **OpenAlex에 아직 없는 논문(최근 논문)은 키워드 없이 적재**한다 - 키워드 필터(`find_candidates`)로는
+         안 걸리고 벡터/BM25(필터 완화 단계)로만 찾힌다. 사전 적재의 "OpenAlex에 있는 논문만" 규칙과 다른 점.
+         같은 OpenAlex work가 이미 다른 arXiv 논문에 붙어 있으면 `openalex_id`만 비우고 넣는다.
+       - 처리: `pool_supplements`의 pending을 `FOR UPDATE SKIP LOCKED`로 하나씩 잡아 처리 (서버 프로세스가
+         여러 개여도 중복 처리 없음, 1시간 넘게 멈춘 작업은 다시 잡음).
+       - 임베딩: 적재 때는 안 하고 대기열로 남긴다 -> `uv run python embed_pool.py embed-queue`가 fastembed로
+         처리 (로컬 CPU 약 1편/초 - 15편 18초, 모델 로드 포함). 매일 밤 자동 실행은 8번에서 스케줄링.
+       - CLI: `uv run python pool_supplement.py request "kw" ... | run | backfill | status`.
+         `backfill`은 이미 등록된 사용자 키워드 전체를 한 번에 판단·수집한다 (7-2-c 이전에 등록된 키워드용).
+       - 함정: httpx는 INFO 로그에 요청 URL 전체를 찍는데 OpenAlex URL에 `api_key`가 들어 있다 -> CLI에서
+         `httpx` 로거를 WARNING으로 내려둠. 로깅 설정을 바꿀 때 다시 INFO로 올리지 말 것.
+       - fastembed 모델(약 130MB)은 기본으로 OS 임시 폴더(`fastembed_cache`)에 받아져 지워지면 다시 받는다.
+         서버에서는 `FASTEMBED_CACHE_PATH` 환경변수로 영구 경로(Docker면 볼륨)를 지정할 것 (8번).
+       - 테스트: "agent2agent protocol"(사전에 없음) arXiv 7편 중 2편 추가, "LLM personas"(풀 29편) 64편 중
+         13편 추가(그중 9편 OpenAlex 키워드 연결), "speculative decoding"(748편)은 대상 아님, 재요청 시 30일
+         규칙으로 건너뜀, embed-queue로 대기열 0 확인.
+   - [x] 7-3. 발송 파이프라인을 "발송 결정(새벽)"과 "발송(아침)"으로 분리 + 발송 결정 시
+     전문·레퍼런스 수집, 레퍼런스 중요도 계산, 브리핑 생성 (비동기) - 완료 (2026-12-18)
+     - 구성: `dispatch.py`(decide / prepare / deliver / status CLI + 함수), `paper_prep.py`(논문 1편 자료 준비),
+       `fulltext.py`(전문 수집·청킹), `briefing.py`(Gemini 브리핑), `arxiv_client.py`(arXiv 요청 공통 창구 -
+       요청 간 3초 규칙을 한 곳에서 지킴, `pool_supplement.py`도 이걸 쓰도록 바꿈).
+     - 테이블: `send_plans`(db.py, 사용자별 보낼 예정 목록 planned/sent/failed), `paper_materials`(논문별 150자
+       요약·브리핑·전문 상태), `fulltext_chunks`(전문 청크 + halfvec 임베딩 + tsvector), `paper_references`
+       (레퍼런스 + 중요도 항목별 값) - 모두 pool_db.py/db.py SCHEMA.
+     - decide: HF Daily Papers를 한 번 받아 사용자별로 필터 -> 3편을 `send_plans`에 planned로 넣음 (sent_papers와
+       아직 안 보낸 planned는 제외) -> 150자 요약은 **논문 단위로 1번만** 만들어 paper_materials에 저장 (예전에는
+       같은 논문도 사용자마다 따로 요약했음). 발송 논문도 공용 풀에 넣는다(arXiv 메타데이터, source='arxiv_api').
+     - prepare (논문 1편, 단계별 저장이라 실패해도 다음 실행이 이어감): 전문(arXiv HTML -> ar5iv -> PDF 텍스트) ->
+       Semantic Scholar 레퍼런스(arXiv에 있는 건 풀에 source='reference'로 추가) -> 중요도 -> 중요도 상위
+       **5편**(사용자 결정)의 전문(전문 없는 레퍼런스는 건너뛰고 다음 순위, 최대 10편 시도) -> 브리핑(Gemini 1회).
+       이미 전문을 시도한 논문은 다시 수집하지 않는다(`paper_materials.fulltext_source`).
+     - deliver: planned를 사용자별로 카카오 발송 -> sent + sent_papers 기록. 자료 준비가 덜 끝나도 보낸다.
+       요약이 없으면(무료 한도 초과) 다시 시도하고, 그래도 없으면 planned로 남겨 다음 deliver에서 보낸다.
+     - `POST /api/send-now`는 이제 그 사용자 한 명에 대해 `dispatch.decide` -> `dispatch.deliver`를 하고, 응답 뒤
+       `dispatch.prepare`를 백그라운드로 돌린다 (`pipeline_graph.run_pipeline`은 이제 main.py/evaluator.py만 씀).
+       async가 아닌 일반 함수로 바꿈 - 동기 I/O가 이벤트 루프를 막지 않게 FastAPI 스레드풀에서 돈다.
+     - 결정 사항 (2026-12-18 사용자): HTML 전문이 없으면 GROBID 대신 **pypdf로 PDF 텍스트 추출**(섹션 없음, 길이로
+       청킹). 중요도 "문맥 표현"은 **규칙 기반** - 인용 문장에 build on/based on/extend/following/inspired by 등이
+       있으면 20, Semantic Scholar intents에 methodology면 10, 나머지 0 (`paper_prep.DIRECT_BASIS`).
+     - isInfluential "알 수 없음" 판정: Semantic Scholar가 아직 계산하지 않은 신규 논문은 레퍼런스가 전부 false로
+       온다 -> **한 레퍼런스도 true가 아니면 알 수 없음으로 보고** 95/55 환산 (`is_influential` NULL로 저장).
+     - 청킹: 최상위 섹션 경계, 하위 섹션 제목에서 새 청크, 표(캡션+행 " | ")·그림 캡션은 앞 문단 청크에 붙임,
+       수식은 MathML 대신 LaTeX `alttext`, 약 1500자 목표, 참고문헌 제외. 청크 임베딩 입력은 "섹션. 본문".
+     - arXiv에 없는 레퍼런스(학술지 논문 등)는 풀에 못 넣지만(paper_id가 arXiv ID 체계) `paper_references`에
+       제목·S2 초록·인용 문맥을 남긴다 (`ref_paper_id` NULL).
+     - 테스트 (2402.01528 "Decoding Speculative Decoding"): 전문 42청크, 레퍼런스 54편(풀 31편), 중요도 상위 =
+       Online Speculative Decoding / Chen et al. / Leviathan et al. (원조 논문들이 위로 옴), 레퍼런스 전문 5편,
+       브리핑은 수치·모델명 포함 구체적. 로컬 CPU에서 약 7분(전문 6편 362청크 임베딩이 대부분).
+       decide/deliver는 테스트 날짜 + 가짜 발송 함수로 확인 (중복 없이 추가 결정, 재발송 없음).
+     - 확인된 한계: Semantic Scholar에 arXiv ID가 빠진 레퍼런스(예: SpecInfer)는 전문 수집 대상에서 빠짐.
+       제목에 dataset/benchmark가 없는 벤치마크 논문(예: MMLU "Measuring Massive Multitask...")은 감점 안 됨.
+       S2 API 키 없이 공용 한도로 쓰는 중 - 429가 잦아지면 `.env`에 `S2_API_KEY`(무료 신청)를 넣으면 쓰도록 해둠.
+     - 에이전트(7-4)용 접근 함수(브리핑·레퍼런스·청크 검색)는 아직 없다 - `paper_pool.py`에 추가하고
+       `docs/paper_pool_interface.md`에서 팀원과 합의할 것.
    - [ ] 7-4. 논문 분석 에이전트 / RAG 에이전트 (섹션 청킹, 하이브리드 검색: 벡터 + BM25 + RRF)
      - [x] 에이전트 검색 로직 (`reading/` 패키지, 테스트용 저장소 기준 - 아래 "AI와 함께 읽기 -
        에이전트 구현" 참고). 섹션 청킹 자체는 적재(DB 파트) 쪽 작업
@@ -150,56 +236,64 @@ GET  /auth/me              → 현재 로그인한 사용자 정보 (JSON API)
   카카오톡 메시지 전송 권한은 `talk_message`를 넣어야 함 - 위 참고.) 안 넣으면 로그인은
   되지만 `nickname`/`profile_image_url`이 조용히 `null`로 온다.
 
-## DB 스키마 (SQLite, 로컬 프로토타입 기준)
+## DB 스키마 (PostgreSQL - 7-1-f에서 SQLite에서 이전)
+
+사용자 데이터(`db.py`)와 공용 논문 풀(`pool_db.py`)이 **같은 PostgreSQL**(docker-compose의 `db`
+서비스, `pgvector/pgvector:pg17`)을 쓴다. 연결은 `db.get_connection()` 하나로 통일
+(`DATABASE_URL` 환경변수, 기본값 `postgresql://paper:paper@localhost:5432/paper`).
+드라이버는 `psycopg`(v3)를 직접 쓴다 - 대량 적재에 COPY가 필요하고, 쿼리가 단순해서 ORM 없이 충분.
 
 ```sql
 -- 카카오 로그인이 곧 회원가입이므로 password 필드 없음.
 -- 카카오 access/refresh token도 여기 같이 저장 (별도 kakao_accounts 테이블 불필요).
 CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     kakao_id TEXT UNIQUE NOT NULL,
     nickname TEXT,
     profile_image_url TEXT,
     kakao_access_token TEXT NOT NULL,
     kakao_refresh_token TEXT NOT NULL,
     kakao_token_expires_at TIMESTAMP,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP NOT NULL DEFAULT now()
 );
 
 CREATE TABLE keyword_groups (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id),
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id),
     title TEXT NOT NULL,
     source TEXT NOT NULL CHECK (source IN ('manual', 'llm_chat')),
-    is_active INTEGER NOT NULL DEFAULT 1,  -- 그룹별 발송 on/off (아래 섹션 참고)
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,  -- 그룹별 발송 on/off (아래 섹션 참고)
+    created_at TIMESTAMP NOT NULL DEFAULT now()
 );
 
 CREATE TABLE keywords (
-    id INTEGER PRIMARY KEY,
-    group_id INTEGER NOT NULL REFERENCES keyword_groups(id) ON DELETE CASCADE,
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    group_id BIGINT NOT NULL REFERENCES keyword_groups(id) ON DELETE CASCADE,
     keyword_text TEXT NOT NULL
 );
 
 -- 개인용 스크립트의 전역 seen_papers.json과 달리, 사용자마다 "이미 보낸 논문"이
 -- 달라야 해서 사용자별로 발송 이력을 남긴다.
 CREATE TABLE sent_papers (
-    id INTEGER PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id),
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(id),
     hf_id TEXT NOT NULL,
-    sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(user_id, hf_id)
+    sent_at TIMESTAMP NOT NULL DEFAULT now(),
+    UNIQUE (user_id, hf_id)
 );
 ```
 
-> SQLite는 `ON DELETE CASCADE`를 기본적으로 무시한다 - 연결마다 `PRAGMA foreign_keys = ON`을
-> 실행해야 실제로 동작한다 (`db.py`의 `get_connection()`에 이미 반영되어 있음).
+> **컬럼 추가 패턴**: `CREATE TABLE IF NOT EXISTS`는 이미 만들어진 테이블에 새 컬럼을 넣어주지
+> 않는다. 기존 테이블에 컬럼을 추가할 때는 SCHEMA의 CREATE TABLE에 컬럼을 넣고, 같은 SCHEMA에
+> `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...`를 함께 추가한다. (SQLite 시절에는 이걸
+> `_migrate()`에서 `PRAGMA table_info`로 확인했는데, PostgreSQL은 `IF NOT EXISTS` 한 줄로 끝난다.)
 
-> `is_active` 컬럼은 2-5에서 추가됨. `CREATE TABLE IF NOT EXISTS`는 이미 만들어진 테이블에
-> 새 컬럼을 넣어주지 않으므로, `db.py`의 `init_db()`가 `_migrate()`를 통해 기존 `app.db`에
-> `ALTER TABLE ... ADD COLUMN`을 1회성으로 실행해 보정한다 (컬럼이 이미 있으면 아무 것도
-> 안 함). 앞으로 스키마에 컬럼을 더 추가할 때도 이 패턴(SCHEMA에 새 컬럼 추가 + `_migrate()`에
-> 조건부 ALTER 추가)을 재사용하면 된다.
+> **SQLite -> PostgreSQL 이전 시 바뀐 것** (함수 시그니처는 그대로라 server.py/kakao_sender.py 무변경):
+> 자리표시자 `?` -> `%s`, `lastrowid` -> `INSERT ... RETURNING id`, `INSERT OR IGNORE` ->
+> `ON CONFLICT DO NOTHING`, `is_active` INTEGER(0/1) -> BOOLEAN, 날짜 컬럼이 문자열 대신 datetime으로
+> 반환됨(JSON 직렬화는 기존 `default=str`로 처리됨). SQLite의 `PRAGMA foreign_keys = ON`은 불필요
+> (PostgreSQL은 FK/CASCADE가 기본 동작). `DATABASE_URL`은 import 시점이 아니라 연결 시점에 읽는다 -
+> server.py/load_pool.py가 `db`를 import한 **뒤에** `load_dotenv()`를 호출하기 때문.
 
 **관심 키워드 그룹 API 엔드포인트 (구현 완료, `server.py`):**
 ```
@@ -234,6 +328,10 @@ POST   /api/keyword-chat                           # LLM 대화형 키워드 찾
 
 지금은 마이페이지의 "지금 논문 받아보기" 버튼으로 수동 트리거해야 한다. 매일 자동
 실행되는 스케줄링은 로드맵 8번(AWS EventBridge/ECS)에서 붙일 예정.
+
+> **7-3 이후**: send-now는 `pipeline_graph.run_pipeline()` 대신 `dispatch.decide` -> `dispatch.deliver`를
+> 쓴다 (발송 결정/발송 분리, 요약은 논문 단위로 1번). 아래 `_clusters_from_keyword_groups()`는
+> `dispatch.clusters_from_keyword_groups()`로 옮겨졌다. 자세한 건 로드맵 7-3 항목.
 
 `_clusters_from_keyword_groups()`는 `is_active=False`로 꺼둔 그룹을 클러스터 구성에서
 제외한다 - 관심 키워드로 등록은 해뒀지만 오늘은 다른 그룹의 논문만 받고 싶은 경우를 위한
@@ -409,12 +507,12 @@ POST /api/keyword-groups      # 등록 확정 시점에만 호출 (title, keywor
   소스 코드만 바뀐 재빌드에서는 의존성 설치 레이어가 캐시돼 재사용된다.
   `--locked`는 `uv.lock`이 `pyproject.toml`과 어긋나 있으면 빌드를 실패시켜서,
   로컬과 다른 버전이 컨테이너에 들어가는 걸 막아준다.
-- **SQLite 영속성**: 컨테이너를 재생성(재빌드, `docker compose down/up`)해도
-  `app.db`가 사라지면 안 되므로, `db.py`의 `DB_PATH`를 `os.environ.get("DB_PATH",
-  "app.db")`로 바꿔 환경변수로 오버라이드 가능하게 했다. `docker-compose.yml`은
-  `app-data`라는 이름의 볼륨을 `/app/data`에 마운트하고 `DB_PATH=/app/data/app.db`를
-  주입한다 - 로컬 실행(`uv run uvicorn ...`)에서는 이 환경변수가 없으니 그대로
-  `app.db`(프로젝트 루트)를 쓴다.
+- **DB 영속성 (7-1-f 이후)**: 모든 데이터가 `db` 서비스(PostgreSQL)의 `pg-data` 볼륨에 있고,
+  `web` 컨테이너 자체는 상태가 없다. `web`에는 호스트를 서비스 이름 `db`로 바꾼 `DATABASE_URL`을
+  주입하고, `depends_on: condition: service_healthy`로 DB가 준비된 뒤에 뜨게 한다. 로컬
+  실행(`uv run uvicorn ...`)에서는 `DATABASE_URL`이 없으니 기본값(`localhost:5432`)으로 같은 컨테이너
+  DB에 붙는다 - 그래서 로컬 실행 전에도 `docker compose up -d db`는 필요하다.
+  (7-1-f 이전에는 SQLite `app.db`를 `app-data` 볼륨 + `DB_PATH` 환경변수로 영속화했었다.)
 - **비밀값**: `.env`는 이미지에 절대 COPY하지 않는다(`.dockerignore`에 명시) -
   `docker-compose.yml`의 `env_file: .env`로 실행 시점에만 컨테이너 환경변수로
   주입한다. `server.py`의 `load_dotenv()`는 `.env` 파일이 없어도 에러 없이
@@ -652,7 +750,7 @@ EventBridge)에서 붙이지만, 로컬 개발 중에는 두 단계를 각각 �
 - **공용 풀은 제목+초록만 적재한다 (전문은 넣지 않음).** 키워드 추가 시 보강 수집되는 논문도 동일.
 
 **키워드 추가 시** (2-2 직접 입력 / 2-4 대화형 등록 직후): 풀에서 즉시 검색하고, 결과가
-임계값보다 적으면 해당 키워드 논문을 보강 수집한다 (임계값은 테스트로 결정).
+임계값보다 적으면 해당 키워드 논문을 보강 수집한다 (임계값: 키워드당 50편, 아래 "미결 사항" 참고).
 - 사용자가 많아지면 보강 수집(DB 쓰기)이 몰릴 수 있으므로, 보강 수집된 논문은
   **메타데이터만 먼저 저장**하고 임베딩할 내용은 대기열에 넣어 **야간에 일괄 임베딩**한다.
 
@@ -697,8 +795,8 @@ EventBridge)에서 붙이지만, 로컬 개발 중에는 두 단계를 각각 �
 - 브리핑은 벡터 DB에 넣지 않는다 - 유사도로 찾는 자료가 아니라 `paper_id`로 바로 꺼내 쓰는 자료다.
 - 브리핑은 사용자별로 저장하지 않는다 - 같은 논문이면 받는 사람이 달라도 내용이 같다.
   사용자와 논문의 연결은 기존 `sent_papers`가 맡는다.
-- 새 테이블을 추가할 때는 위 "DB 스키마" 섹션의 패턴(SCHEMA에 추가 + 기존 `app.db` 보정이
-  필요하면 `_migrate()`에 조건부 ALTER)을 따른다.
+- 새 테이블을 추가할 때는 위 "DB 스키마" 섹션의 패턴(SCHEMA에 추가 + 기존 테이블에 컬럼을
+  더할 때는 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`)을 따른다.
 
 ### 키워드 정규화 (별칭 사전)
 
@@ -817,9 +915,25 @@ Gemini 무료 티어 할당량이 유한하므로("LLM 모델 선택" 섹션 참
 
 ### 미결 사항 (구현 전에 사용자와 확인할 것)
 
-- ~~벡터 DB 종류~~ -> pgvector로 확정. 임베딩 모델(차원 수가 컬럼을 정하므로 7-2 전에 확정),
-  BM25 구현 방식(Postgres 기본 `ts_rank`는 엄밀한 BM25가 아님 - 확장 사용 여부는 7-4에서 결정)
-- 키워드 추가 시 보강 수집 임계값 (테스트로 결정), 중요 레퍼런스 상위 n편의 n, RRF 상위 개수(5~8 잠정)
+- ~~벡터 DB 종류~~ -> pgvector로 확정.
+- ~~임베딩 모델~~ -> **`BAAI/bge-small-en-v1.5` (384차원)으로 확정 (2026-12-02, 사용자가 위임).**
+  - 저장: pgvector `halfvec(384)` (float16 - 106만 편 약 0.8GB). 공용 풀 초록과 7-3 전문 청크 모두 같은 모델.
+  - 실행: `fastembed`(ONNX, torch 없음 -> Docker 이미지가 가벼움). 검색 쿼리에는 bge 규칙대로
+    `"Represent this sentence for searching relevant passages: "` 접두사를 붙이고, 문서(제목+초록)에는 안 붙인다.
+  - 고른 이유: 무료(API 할당량을 안 씀 - Gemini 무료 티어는 요약/챗에 아껴야 함), 384차원이라 저장·
+    인덱스가 작아 8번 배포 때 작은 DB 인스턴스에 들어감. bge-base(768)는 품질이 조금 낫지만 저장 2배·속도 1/3.
+  - **최초 106만 편 일괄 임베딩은 로컬 CPU가 아니라 Kaggle 노트북 무료 GPU로 한다.** 로컬(Ryzen 5 1600)
+    실측 약 5편/초 -> 약 60시간이라 불가 (다른 프로그램 실행 중 측정이라 과소평가됐을 수 있지만, 몇 배
+    빨라져도 하루 이상). GTX 1050(2GB)은 최신 PyTorch CUDA 빌드 지원이 불확실해 쓰지 않는다.
+    이후 보강 수집분(하루 수백 편 이하)과 검색 쿼리 임베딩은 서버 CPU로 충분하다.
+- BM25 구현 방식(Postgres 기본 `ts_rank`는 엄밀한 BM25가 아님 - 확장 사용 여부는 7-4에서 결정)
+- ~~키워드 추가 시 보강 수집 임계값~~ -> **키워드 1개당 풀 논문 50편 미만이면 보강 수집 (잠정, 사용자가 위임).**
+  - 그룹 단위가 아니라 **키워드 단위**로 판단한다 (그룹 합계로 보면 드문 키워드가 흔한 키워드에 가려짐).
+  - `normalize_keywords()` 결과가 빈 리스트(별칭 사전에 없음)이거나 `count_by_keywords([...]) < 50`이면 대상.
+  - 50의 근거: RAG 에이전트가 최종 5~8편을 고르려면 벡터·BM25가 고를 여지가 있는 후보가 필요함.
+    상수(`POOL_MIN_PAPERS_PER_KEYWORD`)로 두고 7-4 품질 보며 조정.
+- ~~중요 레퍼런스 상위 n편의 n~~ -> **5편으로 확정 (2026-12-18, 사용자 결정)** (`paper_prep.REF_FULLTEXT_TOP`).
+- RRF 상위 개수(5~8 잠정)
 - 검색 실패 쿼리 -> 수집 연결 (검토 중): 검색에 실패한 질문의 라우터 `keywords`를 기록하고,
   자주 실패하는 주제(서로 다른 사용자 N명 이상, 최근 M일 이내)를 야간 보강 수집 대기열로 넘겨
   풀이 실제 수요에 맞춰 채워지게 하는 방안. 기록용 DB를 따로 둘지 고민 중. 실패 쿼리는 자연어라
@@ -865,7 +979,10 @@ DB(공용 풀·벡터 DB·별칭 사전·브리핑 적재)는 팀원이 병렬�
 ## 다음에 할 일
 
 2-1~2-5, 3(Docker 컨테이너화), 4(MCP 서버 분리), 5(LangGraph 그래프화),
-6(요약 품질 평가 - ragas 대신 evaluator.py 직접 구현)까지 완료됨. 다음은 로드맵
-7번(AI와 함께 읽기)을 7-1(공용 논문 풀 사전 적재)부터 진행하고, AWS 배포 + 스케줄링은
+6(요약 품질 평가 - ragas 대신 evaluator.py 직접 구현)까지 완료됨. 7-1(공용 논문 풀 사전 적재 +
+`paper_pool.py` 접근 함수), 7-2(초록 임베딩 106만 편 + 키워드 등록 시 보강 수집), 7-3(발송 결정/자료 준비/
+발송 분리 + 전문·레퍼런스·중요도·브리핑)도 완료됐다. 다음은 7-4(논문 분석 에이전트 / RAG 에이전트)이며,
+에이전트 쪽은 팀원 담당이라 DB 쪽은 에이전트가 쓸 접근 함수(브리핑·레퍼런스 조회, 청크/풀 하이브리드 검색)를
+`docs/paper_pool_interface.md`에서 먼저 합의하고, BM25 구현 방식(미결 사항)을 정해야 한다. 7번을 마친 뒤 AWS 배포 + 스케줄링은
 그 다음(8번)에 한다. 7번의 "미결 사항"에 걸리는 부분은 구현 전에 사용자에게 먼저 확인할 것.
 진행하기 전에 이 파일의 로드맵 체크리스트를 업데이트해서 어디까지 했는지 계속 반영할 것.
