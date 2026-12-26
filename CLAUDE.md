@@ -174,6 +174,14 @@ FastAPI, Docker, MCP, LangGraph/LangChain, RAGAS, AWS, vLLM, A2A
    - [ ] 7-6. RAGAS 지표로 검색/답변 품질 평가 - ragas 라이브러리는 langgraph와 설치 충돌로
      쓸 수 없으므로, 필요한 지표를 `evaluator.py`의 LLM-as-judge 패턴으로 직접 구현
 8. [ ] AWS 배포 + 도메인 연결 + 스케줄링 (EventBridge/ECS)
+   - 2026-12 RDS 선행 시도 후 삭제: 팀원 실데이터 개발용으로 db.t4g.micro에 복원했으나 **이 AWS 계정은 프리 티어가
+     끝나 RDS가 유료**(크레딧 0, 월 15~25달러 예상)라 지움. 개발 중에는 각자 로컬 Docker DB에 덤프
+     (`data/pool_dump/`, 사용자 테이블 데이터 제외)를 복원해서 쓴다 - 절차는 `docs/db_guide.md`.
+     배포 서버를 고르기 전에 계정의 무료/유료 상태부터 확인할 것.
+   - micro(1GB)에서는 106만 개 HNSW 빌드가 불가능했다 (병렬은 공유 메모리 부족, 비병렬은 그래프가
+     maintenance_work_mem을 넘쳐 하루 넘게 걸리는 속도). IVFFlat lists=1000은 약 9시간 걸려 생성됨 -
+     probes=10에서 46ms/recall@10 0.96. 메모리 2GB 이상 서버면 로컬과 같은 HNSW를 쓸 것.
+   - 로컬 복원 시 `PGOPTIONS="-c maintenance_work_mem=2GB"`로 pg_restore해야 HNSW가 빨리 만들어진다 (약 11분).
 9. [ ] (선택) vLLM 셀프호스팅으로 요약 모델 교체
 10. [ ] (선택) A2A로 Collector/Evaluator 에이전트 간 통신 분리
 11. [ ] (후순위) 핫한 논문 알리미 - 트렌드 소스 연동 + 전체 분야 논문 검색
